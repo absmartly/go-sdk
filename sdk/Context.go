@@ -3198,11 +3198,6 @@ func (c *Context) getAssignmentAt(experimentName string, at *clockReading) *cach
 	} else {
 		c.syncLiteralExperiment(st, experimentName)
 	}
-	// A value copy may still carry the old wrapper after its root replaced
-	// Clock_. Use the normalized root's clock before the first reading.
-	if !at.read {
-		at.clock = c.Clock_
-	}
 	// A valid cached assignment only needs the read lock, so concurrent reads
 	// of a shared context do not serialise. An ordinary experiment's lookup
 	// calls no injected code, so it stays inline with explicit unlocks; a
@@ -3233,6 +3228,9 @@ func (c *Context) getAssignmentAt(experimentName string, at *clockReading) *cach
 func (c *Context) cachedAssignmentAt(st *contextState, experimentName string, at *clockReading) *cachedAssignment {
 	// The caller found a switchback and holds no lock: read the clock now,
 	// before taking the lock, then load the definition installed after it.
+	if !at.read {
+		at.clock = c.Clock_
+	}
 	at.now()
 	c.ContextLock_.RLock()
 	defer c.ContextLock_.RUnlock()
@@ -3339,6 +3337,7 @@ func (c *Context) buildAssignmentLocked(st *contextState, experimentName string,
 	var indexed = st.indexedExperiment(experimentName)
 	if indexed != nil && indexed.switchback != nil && !at.read {
 		c.ContextLock_.Unlock()
+		at.clock = c.Clock_
 		at.now()
 		c.ContextLock_.Lock()
 		indexed = st.indexedExperiment(experimentName)
