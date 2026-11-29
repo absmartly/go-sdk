@@ -3179,7 +3179,7 @@ func (c *Context) GetAssignment(experimentName string) *Assignment {
 }
 
 func (c *Context) getAssignment(experimentName string) *cachedAssignment {
-	var at = clockReading{clock: c.live().Clock_}
+	var at = clockReading{clock: c.Clock_}
 	return c.getAssignmentAt(experimentName, &at)
 }
 
@@ -3197,6 +3197,11 @@ func (c *Context) getAssignmentAt(experimentName string, at *clockReading) *cach
 		c = st.manualRoot
 	} else {
 		c.syncLiteralExperiment(st, experimentName)
+	}
+	// A value copy may still carry the old wrapper after its root replaced
+	// Clock_. Use the normalized root's clock before the first reading.
+	if !at.read {
+		at.clock = c.Clock_
 	}
 	// A valid cached assignment only needs the read lock, so concurrent reads
 	// of a shared context do not serialise. An ordinary experiment's lookup
