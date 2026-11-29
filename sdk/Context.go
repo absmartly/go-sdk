@@ -1768,6 +1768,9 @@ var onGetAssignmentAt func()
 // is inside the period the assignment was resolved for, and with the reading
 // that resolved it otherwise, so analysis places it in the period whose
 // variant it carries.
+// To preserve a switchback's individual fallback timestamp after an equivalent
+// rebuild, pass the pointer returned by GetAssignment rather than another
+// by-value copy of it.
 func (c *Context) QueueExposure(assignment *Assignment) {
 	if assignment.Exposed.Load().(bool) {
 		return
@@ -3161,7 +3164,10 @@ func (c *Context) keepExposedRuleAssignment(indexed *indexedExperiment, previous
 // v1.1.1: changing its fields does not change the context's cached
 // assignment. The copy shares the cached Exposed flag (QueueExposure relies
 // on it), the Variables map and the TrafficSplit slice; treat those as
-// read-only.
+// read-only. For a switchback, retain the returned pointer when later calling
+// QueueExposure: its original resolution timestamp is associated with that
+// pointer. An additional by-value copy still deduplicates by Exposed, but may
+// use an equivalent retained resolution's timestamp within the same period.
 func (c *Context) GetAssignment(experimentName string) *Assignment {
 	var entry = c.getAssignment(experimentName)
 	var assignment = *entry.assignment
