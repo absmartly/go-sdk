@@ -17,6 +17,7 @@ import (
 	"math/big"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/absmartly/go-sdk/sdk/jsonmodels"
@@ -262,4 +263,164 @@ func TestSwitchbackClusters_DecodeKeepsTheOrderAndToleratesMalformedValues(t *te
 	expectValue(t, `{"z":"a\"b","a":"c"}`, string(encoded))
 	encoded, _ = json.Marshal(jsonmodels.SwitchbackClusters(nil))
 	expectValue(t, `null`, string(encoded))
+}
+
+// Each occurrence publishes once per source resolution, not once to validate
+// and again to traverse. A second encoding may have a different key or depth.
+type sbSequenceJSON struct {
+	calls  int
+	values []json.RawMessage
+}
+
+func (v *sbSequenceJSON) MarshalJSON() ([]byte, error) {
+	var index = v.calls
+	v.calls++
+	if index >= len(v.values) {
+		index = len(v.values) - 1
+	}
+	return v.values[index], nil
+}
+
+func TestSwitchbackPath_ReusesTheValidatedEncoding(t *testing.T) {
+	var deep = json.RawMessage(`{"city":"second","deep":` + strings.Repeat("[", switchbackMaxDepth) + `0` + strings.Repeat("]", switchbackMaxDepth) + `}`)
+	for _, tc := range []struct {
+		name  string
+		path  string
+		wrap  func(*sbSequenceJSON) interface{}
+		first json.RawMessage
+		want  string
+	}{
+		{"root object", "geo/city", func(v *sbSequenceJSON) interface{} { return v }, json.RawMessage(`{"city":"first"}`), "first"},
+		{"map child", "geo/child/city", func(v *sbSequenceJSON) interface{} { return map[string]interface{}{"child": v} }, json.RawMessage(`{"city":"first"}`), "first"},
+		{"slice element", "geo/0/city", func(v *sbSequenceJSON) interface{} { return []interface{}{v} }, json.RawMessage(`{"city":"first"}`), "first"},
+		{"scalar leaf", "geo/city", func(v *sbSequenceJSON) interface{} { return map[string]interface{}{"city": v} }, json.RawMessage(`"first"`), "first"},
+		{"root scalar", "geo", func(v *sbSequenceJSON) interface{} { return v }, json.RawMessage(`"first"`), "first"},
+		{"overdepth first", "geo/city", func(v *sbSequenceJSON) interface{} { return v }, deep, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var value = &sbSequenceJSON{values: []json.RawMessage{tc.first, deep}}
+			if got := parseSwitchbackPath(tc.path).resolveAttribute(tc.wrap(value)); got != tc.want || value.calls != 1 {
+				t.Fatalf("key=%q calls=%d, want key=%q calls=1", got, value.calls, tc.want)
+			}
+		})
+	}
+	var shared = &sbSequenceJSON{values: []json.RawMessage{json.RawMessage(`{"city":"first"}`), json.RawMessage(`{"city":"second"}`)}}
+	// encoding/json reads each occurrence, even when siblings alias. Do not
+	// memoize by pointer identity and accidentally select the first encoding.
+	expectValue(t, "second", parseSwitchbackPath("geo/1/city").resolveAttribute([]interface{}{shared, shared}))
+	expectValue(t, 2, shared.calls)
+	var overdepth = &sbSequenceJSON{values: []json.RawMessage{deep, json.RawMessage(`{"city":"first"}`)}}
+	expectValue(t, "", parseSwitchbackPath("geo/city").resolveAttribute(overdepth))
+	expectValue(t, 1, overdepth.calls)
+	// The opaque object uses exactly the depth left by its native parent.
+	for _, n := range []int{switchbackMaxDepth - 2, switchbackMaxDepth - 1} {
+		var opaque = &sbSequenceJSON{values: []json.RawMessage{json.RawMessage(`{"city":"first","deep":` + strings.Repeat("[", n) + `0` + strings.Repeat("]", n) + `}`)}}
+		var want = "first"
+		if n == switchbackMaxDepth-1 {
+			want = ""
+		}
+		expectValue(t, want, parseSwitchbackPath("geo/child/city").resolveAttribute(map[string]interface{}{"child": opaque}))
+		expectValue(t, 1, opaque.calls)
+	}
+}
+
+func TestSwitchbackServing_SeparateLinkedSourcesReadSeparateEncodings(t *testing.T) {
+	var value = &sbSequenceJSON{values: []json.RawMessage{json.RawMessage(`"first"`), json.RawMessage(`"second"`)}}
+	var definition = newSwitchbackDefinition(sbClusters("user_id", "geo", "device_id", "geo"))
+	var read = func(path *switchbackPath) string { return path.resolveAttribute(value) }
+	var got = resolveSwitchbackServing(definition, nil, map[string]string{"user_id": "u", "device_id": "d"}, read)
+	var want = switchbackServing{status: switchbackIneligible, unitType: "user_id", uid: "u"}
+	if got != want || value.calls != 2 {
+		t.Fatalf("serving=%+v calls=%d, want %+v calls=2 (sources disagree)", got, value.calls, want)
+	}
+	// Context integration also must not reuse one source's view for the next.
+	var attribute = &sbSequenceJSON{values: []json.RawMessage{json.RawMessage(`"first"`), json.RawMessage(`"second"`)}}
+	var experiment = sbAttributeSwitchback("geo")
+	experiment.SwitchbackClusters = sbClusters("user_id", "geo", "device_id", "geo")
+	var h = sbCreateBare(t, map[string]string{"user_id": "u", "device_id": "d"}, sbData(experiment))
+	h.setAttribute("geo", attribute)
+	expectInt(t, 0, h.at(sbAnchor+1).treatment("exp_sb"))
+	h.expectPending(0)
+	if attribute.calls != 2 {
+		t.Fatalf("context read %d encodings, want two independent source reads", attribute.calls)
+	}
+	// A later resolution must not keep the first source's prepared view.
+	if key := parseSwitchbackPath("geo").resolveAttribute(value); key != "second" || value.calls != 3 {
+		t.Fatalf("next resolution key=%q calls=%d, want second and 3", key, value.calls)
+	}
+}
+
+func sbFinitePointerChain(value interface{}, length int) interface{} {
+	for i := 0; i < length; i++ {
+		var next = value
+		value = &next
+	}
+	return value
+}
+
+func TestSwitchbackPath_FinitePointersSpendNoContainerDepth(t *testing.T) {
+	var scalar = sbFinitePointerChain("Porto", 70)
+	if encoded, err := json.Marshal(scalar); err != nil || string(encoded) != `"Porto"` {
+		t.Fatalf("fixture: encoding=%s error=%v", encoded, err)
+	}
+	expectValue(t, "Porto", parseSwitchbackPath("geo").resolveAttribute(scalar))
+	expectValue(t, "Porto", switchbackClusterKey(scalar))
+	var object = sbFinitePointerChain(map[string]interface{}{"city": scalar}, 70)
+	expectValue(t, "Porto", parseSwitchbackPath("geo/city").resolveAttribute(object))
+	expectValue(t, scalar, switchbackStep(object, "city", 0, false))
+	var root = map[string]interface{}{"city": scalar, "deep": sbFinitePointerChain(sbNestedMaps(63), 70)}
+	expectValue(t, "Porto", parseSwitchbackPath("geo/city").resolveAttribute(root))
+	root["deep"] = sbFinitePointerChain(sbNestedMaps(64), 70)
+	expectValue(t, "", parseSwitchbackPath("geo/city").resolveAttribute(root))
+}
+
+func TestSwitchbackPath_PreparedViewKeepsNativeNumberKinds(t *testing.T) {
+	for _, tc := range []struct {
+		value interface{}
+		want  string
+	}{
+		{float64(3), ""}, {float32(3), ""}, {3, "3"},
+		{json.Number("3"), "3"}, {json.Number("3.0"), ""}, {json.Number("3e0"), ""},
+		{json.Number(""), "0"}, {json.Number("bad"), ""},
+		{json.RawMessage(`3`), "3"}, {json.RawMessage(`3.0`), ""},
+	} {
+		for _, c := range []struct {
+			path string
+			root interface{}
+		}{
+			{"geo", tc.value},
+			{"geo/city", map[string]interface{}{"city": tc.value}},
+			{"geo/0/city", []interface{}{map[string]interface{}{"city": tc.value}}},
+		} {
+			if got := parseSwitchbackPath(c.path).resolveAttribute(c.root); got != tc.want {
+				t.Errorf("%s over %T(%v): key=%q, want %q", c.path, tc.value, tc.value, got, tc.want)
+			}
+		}
+	}
+	// Only opaque encodings use JSON number syntax rather than native kinds.
+	expectValue(t, "3", parseSwitchbackPath("geo/City").resolveAttribute(struct{ City float64 }{3}))
+}
+
+func TestSwitchbackPath_OpaqueDuplicateNamesFailOnlyTheirLookup(t *testing.T) {
+	var members = map[string]interface{}{"cit\xff": "a", "cit\xfe": "b", "safe": "Porto"}
+	for _, tc := range []struct {
+		name      string
+		value     interface{}
+		prefix    string
+		duplicate string
+	}{
+		{"native map", members, "geo/", "cit�"},
+		{"integer keyed map", map[int]interface{}{1: members}, "geo/'1'/", "cit�"},
+		{"struct", struct{ Members interface{} }{members}, "geo/Members/", "cit�"},
+		{"opaque array", json.RawMessage(`[{"cit�":"a","cit�":"b","safe":"Porto"}]`), "geo/0/", "cit�"},
+		{"escaped ASCII name", json.RawMessage(`{"city":"a","ci\u0074y":"b","safe":"Porto"}`), "geo/", "city"},
+		{"duplicate container", json.RawMessage(`{"city":{"key":"a"},"city":{"key":"b"},"safe":"Porto"}`), "geo/", "city/key"},
+		{"duplicate nil", json.RawMessage(`{"city":null,"city":"b","city":"c","safe":"Porto"}`), "geo/", "city"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			expectValue(t, "", parseSwitchbackPath(tc.prefix+tc.duplicate).resolveAttribute(tc.value))
+			expectValue(t, "Porto", parseSwitchbackPath(tc.prefix+"safe").resolveAttribute(tc.value))
+		})
+	}
+	expectValue(t, "Porto", parseSwitchbackPath("geo/'1'/cit�").resolveAttribute(map[int]interface{}{1: map[string]string{"cit\xff": "Porto"}}))
 }

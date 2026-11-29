@@ -586,13 +586,12 @@ func TestSwitchbackLoad_ExpiryKeepsASharedClaimAnotherSlotHolds(t *testing.T) {
 }
 
 // sbResolutionKey publishes a different cluster for each cluster
-// resolution. One resolution marshals the attribute twice (once to check it
-// is encodable, once to read the key), so calls/2 counts resolutions.
+// resolution. Each resolution validates and reads the same single encoding.
 type sbResolutionKey struct{ calls *int }
 
 func (k sbResolutionKey) MarshalJSON() ([]byte, error) {
 	*k.calls++
-	if (*k.calls-1)/2 == 0 {
+	if *k.calls == 1 {
 		return []byte(`"porto"`), nil
 	}
 	return []byte(`"lisbon"`), nil
@@ -610,8 +609,8 @@ func TestSwitchbackLoad_ColdAudienceRetryKeepsTheFirstClusterRead(t *testing.T) 
 	h.setAttribute(sbClusterPath, sbResolutionKey{&calls})
 	h.at(sbAnchor + 5).peek("exp_sb")
 	var slot = h.ctx.getAssignment("exp_sb").switchback
-	if slot.serving.clusterKey != "porto" || calls != 2 {
-		t.Fatalf("the slot is keyed %q after %d marshal calls, want the first resolution %q from 2", slot.serving.clusterKey, calls, "porto")
+	if slot.serving.clusterKey != "porto" || calls != 1 {
+		t.Fatalf("the slot is keyed %q after %d marshal calls, want the first resolution %q from 1", slot.serving.clusterKey, calls, "porto")
 	}
 }
 

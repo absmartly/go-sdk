@@ -110,20 +110,18 @@ func tryParseInt32(s string) (int, bool) {
 // encoding, or one that contains a container cycle or nests containers
 // deeper than switchbackMaxDepth, yields none.
 //
-// Maps, slices and scalars are walked in place rather than re-encoded, so a
-// Go float stays a float: encoding/json writes 3.0 as 3, which would read
-// back as an integer. Values with their own JSON encoding (a json.Marshaler
-// or encoding.TextMarshaler, []byte, structs, maps with non-string keys) are
-// read from that encoding, decoded with UseNumber. It runs under ContextLock_,
-// so such a marshaler must not call back into the context.
+// Maps, slices and scalars retain their native scalar kinds, so a Go float
+// stays a float: encoding/json writes 3.0 as 3, which would read back as an
+// integer. Validation builds a resolution-local view, decoding opaque values
+// from the very encoding it validated, with UseNumber. Nothing is shared with
+// another source resolution, even if two linked units read the same attribute.
+// It runs under ContextLock_, so a marshaler must not call back into the context.
 func (p *switchbackPath) resolveAttribute(root interface{}) string {
-	if root == nil {
+	var view, ok = switchbackValidatedView(reflect.ValueOf(root), map[switchbackContainer]bool{}, 0)
+	if !ok || !view.IsValid() {
 		return ""
 	}
-	if !switchbackEncodable(reflect.ValueOf(root), map[switchbackContainer]bool{}, 0) {
-		return ""
-	}
-	var current = root
+	var current = view.Interface()
 	for i := 1; i < len(p.keys) && current != nil; i++ {
 		current = switchbackStep(current, p.keys[i], p.indices[i], p.isIndex[i])
 	}
@@ -180,34 +178,104 @@ func jsonElement(element reflect.Value) reflect.Value {
 	return element
 }
 
-// switchbackJSONView is the value as a JSON reader would see it: pointers
-// and interfaces dereferenced (nil gives an invalid value), and values whose
-// encoding is not their Go shape replaced by that encoding decoded with
-// UseNumber.
-func switchbackJSONView(value reflect.Value) reflect.Value {
-	for hops := 0; value.IsValid() && (value.Kind() == reflect.Ptr || value.Kind() == reflect.Interface); hops++ {
-		if value.IsNil() || hops > switchbackMaxDepth {
-			return reflect.Value{}
+// switchbackDereference follows transparent pointers and interfaces. Only a
+// repeated pointer identity is a cycle; finite indirection spends no container
+// depth. Opaque pointers are left for encoding/json, including nil marshalers.
+func switchbackDereference(value reflect.Value) (reflect.Value, bool) {
+	type pointer struct {
+		address uintptr
+		typeOf  reflect.Type
+	}
+	var seen map[pointer]bool
+	for value.IsValid() && (value.Kind() == reflect.Ptr || value.Kind() == reflect.Interface) && !switchbackOpaque(value) {
+		if value.IsNil() {
+			return reflect.Value{}, true
 		}
-		if switchbackOpaque(value) {
-			break
+		if value.Kind() == reflect.Ptr {
+			var id = pointer{value.Pointer(), value.Type()}
+			if seen[id] {
+				return reflect.Value{}, false
+			}
+			if seen == nil {
+				seen = make(map[pointer]bool)
+			}
+			seen[id] = true
 		}
 		value = value.Elem()
 	}
-	if !value.IsValid() || !switchbackOpaque(value) {
+	return value, true
+}
+
+// switchbackJSONView is the value as a JSON reader would see it: transparent
+// pointers and interfaces dereferenced, opaque values decoded with UseNumber.
+// During resolveAttribute, the validated view has no opaque values left, so
+// traversal never calls a marshaler a second time.
+func switchbackJSONView(value reflect.Value) reflect.Value {
+	var ok bool
+	value, ok = switchbackDereference(value)
+	if !ok || !value.IsValid() || !switchbackOpaque(value) {
 		return value
 	}
 	var encoded, err = json.Marshal(jsonElement(value).Interface())
 	if err != nil {
 		return reflect.Value{}
 	}
-	var decoder = json.NewDecoder(bytes.NewReader(encoded))
-	decoder.UseNumber()
-	var decoded interface{}
-	if decoder.Decode(&decoded) != nil || decoded == nil {
+	var decoded, decodeErr = switchbackDecodeJSON(encoded)
+	if decodeErr != nil {
 		return reflect.Value{}
 	}
 	return reflect.ValueOf(decoded)
+}
+
+// switchbackDecodeJSON retains ambiguous member names instead of letting
+// encoding/json's map decoder silently select the last one. A duplicated name
+// stays present with a nil value (also after a third occurrence), so only that
+// lookup fails; unique siblings and their subtrees remain accessible.
+func switchbackDecodeJSON(encoded []byte) (interface{}, error) {
+	var decoder = json.NewDecoder(bytes.NewReader(encoded))
+	decoder.UseNumber()
+	return switchbackDecodeValue(decoder)
+}
+
+func switchbackDecodeValue(decoder *json.Decoder) (interface{}, error) {
+	var token, err = decoder.Token()
+	if err != nil {
+		return nil, err
+	}
+	switch token {
+	case json.Delim('{'):
+		var object = make(map[string]interface{})
+		for decoder.More() {
+			var name, err = decoder.Token()
+			if err != nil {
+				return nil, err
+			}
+			var value, valueErr = switchbackDecodeValue(decoder)
+			if valueErr != nil {
+				return nil, valueErr
+			}
+			var key = name.(string)
+			if _, duplicate := object[key]; duplicate {
+				value = nil
+			}
+			object[key] = value
+		}
+		_, err = decoder.Token()
+		return object, err
+	case json.Delim('['):
+		var array = make([]interface{}, 0)
+		for decoder.More() {
+			var value, err = switchbackDecodeValue(decoder)
+			if err != nil {
+				return nil, err
+			}
+			array = append(array, value)
+		}
+		_, err = decoder.Token()
+		return array, err
+	default:
+		return token, nil
+	}
 }
 
 var (
@@ -237,55 +305,53 @@ func switchbackOpaque(value reflect.Value) bool {
 	return false
 }
 
-// switchbackEncodable reports whether the value has a JSON encoding without
-// a container cycle and with containers nested at most switchbackMaxDepth
-// deep. Elements are checked as encoding/json encodes them (jsonElement).
-// path holds the containers on the current branch only, so a value shared by
-// two siblings is not a cycle.
+// switchbackValidatedView checks encodability, cycles and the container-depth
+// budget while preparing the view used by this one source resolution. Native
+// containers are copied without re-encoding their scalar kinds; each opaque
+// occurrence is marshaled once and decoded from those same validated bytes.
+// path holds only this branch's containers, so sharing is not a cycle.
 type switchbackContainer struct {
 	pointer uintptr
 	length  int
 }
 
-func switchbackEncodable(value reflect.Value, path map[switchbackContainer]bool, depth int) bool {
-	for hops := 0; value.IsValid() && (value.Kind() == reflect.Ptr || value.Kind() == reflect.Interface) && !switchbackOpaque(value); hops++ {
-		if value.IsNil() {
-			return true
-		}
-		if hops > switchbackMaxDepth {
-			// A pointer or interface cycle (var v any; v = &v) has no
-			// JSON encoding.
-			return false
-		}
-		value = value.Elem()
-	}
-	if !value.IsValid() {
-		return true
+func switchbackValidatedView(value reflect.Value, path map[switchbackContainer]bool, depth int) (reflect.Value, bool) {
+	var ok bool
+	value, ok = switchbackDereference(value)
+	if !ok || !value.IsValid() {
+		return value, ok
 	}
 	if switchbackOpaque(value) || value.Type() == jsonNumberType {
 		// encoding/json does not bound nesting, so the encoding's own
 		// containers spend what is left of this value's depth budget.
 		var encoded, err = json.Marshal(jsonElement(value).Interface())
-		return err == nil && jsonNestingDepth(encoded) <= switchbackMaxDepth-depth
+		if err != nil || jsonNestingDepth(encoded) > switchbackMaxDepth-depth {
+			return reflect.Value{}, false
+		}
+		if value.Type() == jsonNumberType {
+			return value, true
+		}
+		var decoded, decodeErr = switchbackDecodeJSON(encoded)
+		return reflect.ValueOf(decoded), decodeErr == nil
 	}
 	switch value.Kind() {
 	case reflect.Map, reflect.Slice, reflect.Array:
 	case reflect.Chan, reflect.Func, reflect.UnsafePointer, reflect.Complex64, reflect.Complex128:
-		return false
+		return reflect.Value{}, false
 	case reflect.Float32, reflect.Float64:
-		// NaN and the infinities have no JSON encoding.
+		// NaN and the infinities have no JSON encoding. Keep finite floats
+		// native: a whole float still must not become an integer key.
 		var _, err = json.Marshal(jsonElement(value).Interface())
-		return err == nil
+		return value, err == nil
 	default:
-		return true
+		return value, true
 	}
-	// A nil map or slice encodes as null, not as a container, so it spends
-	// no depth.
+	// A nil map or slice encodes as null and spends no container depth.
 	if value.Kind() != reflect.Array && value.IsNil() {
-		return true
+		return reflect.Value{}, true
 	}
 	if depth >= switchbackMaxDepth {
-		return false
+		return reflect.Value{}, false
 	}
 	var container switchbackContainer
 	if value.Kind() != reflect.Array {
@@ -294,26 +360,41 @@ func switchbackEncodable(value reflect.Value, path map[switchbackContainer]bool,
 			container.length = value.Len()
 		}
 		if path[container] {
-			return false
+			return reflect.Value{}, false
 		}
 		path[container] = true
 		defer delete(path, container)
 	}
+	var prepare = func(element reflect.Value) (interface{}, bool) {
+		var view, ok = switchbackValidatedView(element, path, depth+1)
+		if !ok || !view.IsValid() {
+			return nil, ok
+		}
+		return view.Interface(), true
+	}
 	if value.Kind() == reflect.Map {
+		var object = make(map[string]interface{}, value.Len())
 		var it = value.MapRange()
 		for it.Next() {
-			if !switchbackEncodable(it.Value(), path, depth+1) {
-				return false
+			var element, ok = prepare(it.Value())
+			if !ok {
+				return reflect.Value{}, false
 			}
+			// Keep original names so switchbackStep can detect collisions
+			// between their published UTF-8 spellings.
+			object[it.Key().String()] = element
 		}
-		return true
+		return reflect.ValueOf(object), true
 	}
-	for i := 0; i < value.Len(); i++ {
-		if !switchbackEncodable(jsonElement(value.Index(i)), path, depth+1) {
-			return false
+	var array = make([]interface{}, value.Len())
+	for i := range array {
+		var element, ok = prepare(jsonElement(value.Index(i)))
+		if !ok {
+			return reflect.Value{}, false
 		}
+		array[i] = element
 	}
-	return true
+	return reflect.ValueOf(array), true
 }
 
 // jsonNestingDepth is the deepest object or array nesting in encoded JSON.
