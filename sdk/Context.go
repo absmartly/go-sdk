@@ -1272,7 +1272,12 @@ func (c *Context) evictAssignmentMissingUnit(st *contextState, slot assignmentSl
 			// Never published, so retiring it loses nothing: a read already
 			// holding it sees the retirement and resolves again with the
 			// unit, instead of serving the superseded non-participant.
+			c.EventLock_.Lock()
 			entry.retirement.Store(true)
+			// A read may already hold this silent slot. Seal an unclaimed
+			// flag so its admission retries with the newly linked unit.
+			assignment.Exposed.CompareAndSwap(false, true)
+			c.EventLock_.Unlock()
 		} else {
 			c.EventLock_.Lock()
 			var retired = entry.retirement.Swap(true)
@@ -3950,6 +3955,7 @@ func snapshotLiteralSwitchback(data jsonmodels.Experiment) jsonmodels.Experiment
 		var v = *p
 		return &v
 	}
+	data.Split = copyFloat64(data.Split)
 	data.SwitchbackStartAt = copyPointer(data.SwitchbackStartAt)
 	data.SwitchbackPeriodMs = copyPointer(data.SwitchbackPeriodMs)
 	return data
@@ -4345,7 +4351,11 @@ func (c *Context) setData(data jsonmodels.ContextData, buffer *diagnosticBuffer)
 				kept = append(kept, candidate)
 			}
 		}
-		indexVariables[key] = kept
+		if len(kept) == 0 {
+			delete(indexVariables, key)
+		} else {
+			indexVariables[key] = kept
+		}
 	}
 	for name := range switchbackNames {
 		var winner = index[name]

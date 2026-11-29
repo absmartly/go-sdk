@@ -911,3 +911,73 @@ func TestSwitchbackLoad_RepeatedNameOrdersWinningVariableDefinition(t *testing.T
 		})
 	}
 }
+
+// A treatment read already holding a silent no-unit slot retries when SetUnit
+// retires it before the read settles.
+func TestSwitchbackLoad_InFlightTreatmentSeesSetUnit(t *testing.T) {
+	var h = sbCreateAt(t, sbAnchor+5, map[string]string{}, sbData(sbDefault(2, sbHour)))
+	var armed = true
+	afterReadResolve = func() {
+		if armed {
+			armed = false
+			if err := h.ctx.SetUnit(sbUnitType, sbUID); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	defer func() { afterReadResolve = nil }()
+	expectInt(t, sbExpected2Arms[0], h.treatment("exp_sb"))
+	var queued = queuedExposures(h.ctx)
+	if len(queued) != 1 || queued[0].Name != "exp_sb" || !queued[0].Assigned || queued[0].Variant != sbExpected2Arms[0] {
+		t.Fatalf("queued %+v, want scheduled serving exposure", queued)
+	}
+}
+
+// Split identity uses an owned snapshot, so an in-place grid edit creates a
+// new generation and re-resolves the cached cluster.
+func TestSwitchbackLoad_LiteralInPlaceSplitEditChangesGeneration(t *testing.T) {
+	var sb = sbDefault(2, sbHour)
+	var lit = audienceLiteral(sb)
+	lit.Units_ = map[string]string{sbUnitType: sbUID}
+	lit.Clock_ = &sbClock{now: sbAnchor + 5}
+	_ = lit.SetAttribute(sbClusterPath, sbClusterKey)
+	lit.PeekTreatment("exp_sb")
+	var before = lit.state().indexedExperiment("exp_sb").switchback.generation
+	lit.Index_["exp_sb"].Data.Split[0], lit.Index_["exp_sb"].Data.Split[1] = 0.25, 0.75
+	lit.PeekTreatment("exp_sb")
+	if after := lit.state().indexedExperiment("exp_sb").switchback.generation; after == before {
+		t.Fatal("split edit kept generation")
+	}
+}
+
+// A key supplied only by a losing switchback entry is not left behind empty.
+func TestSwitchbackLoad_RepeatedNameDropsKeysWithoutCandidates(t *testing.T) {
+	var old = sbExperiment(1, "dup", 2, sbHour)
+	for i := range old.Variants {
+		old.Variants[i].Config = `{"old_key":1}`
+	}
+	var winner = sbUnit(sbExperiment(2, "dup", 2, sbHour))
+	for i := range winner.Variants {
+		winner.Variants[i].Config = `{"new_key":2}`
+	}
+	var h = sbCreate(t, sbData(old, winner))
+	var keys, err = h.ctx.GetVariableKeysAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, found := keys["old_key"]; found {
+		t.Fatalf("stale key in %+v", keys)
+	}
+	if got := keys["new_key"]; len(got) != 1 || got[0] != "dup" {
+		t.Fatalf("new_key %+v", got)
+	}
+}
+
+// An unservable schedule suppresses only the scheduled draw, not full-on.
+func TestSwitchbackLoad_UnservableScheduleKeepsEarlierFullOnDecision(t *testing.T) {
+	var sb = sbDefault(2, sbHour)
+	sb.SwitchbackStartAt, sb.FullOnVariant = nil, 1
+	var h = sbCreate(t, sbData(sb))
+	expectInt(t, 1, h.treatment("exp_sb"))
+	h.expectPending(1)
+}

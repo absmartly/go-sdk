@@ -12,6 +12,7 @@ package sdk
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding"
 	"encoding/hex"
 	"encoding/json"
 	"math/big"
@@ -423,4 +424,27 @@ func TestSwitchbackPath_OpaqueDuplicateNamesFailOnlyTheirLookup(t *testing.T) {
 		})
 	}
 	expectValue(t, "Porto", parseSwitchbackPath("geo/'1'/cit�").resolveAttribute(map[int]interface{}{1: map[string]string{"cit\xff": "Porto"}}))
+}
+
+type sbTextFirst struct{}
+
+func (sbTextFirst) MarshalText() ([]byte, error) { return []byte("porto"), nil }
+func (sbTextFirst) MarshalJSON() ([]byte, error) { return []byte(`"lisbon"`), nil }
+
+type sbChangingText struct{ calls int }
+
+func (v *sbChangingText) MarshalText() ([]byte, error) {
+	v.calls++
+	return []byte([]string{"first", "second"}[v.calls-1]), nil
+}
+
+// A map member keeps its declared marshaler interface, and aliased members are
+// prepared in encoding/json's sorted key order.
+func TestSwitchbackPath_PreparesNativeMapMembersAsEncodingJSON(t *testing.T) {
+	var declared = map[string]encoding.TextMarshaler{"city": sbTextFirst{}}
+	expectValue(t, "porto", parseSwitchbackPath("geo/city").resolveAttribute(declared))
+	var shared = &sbChangingText{}
+	var aliases = map[string]encoding.TextMarshaler{"b": shared, "a": shared}
+	expectValue(t, "second", parseSwitchbackPath("geo/b").resolveAttribute(aliases))
+	expectValue(t, 2, shared.calls)
 }

@@ -5,6 +5,7 @@ import (
 	"encoding"
 	"encoding/json"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -323,7 +324,21 @@ func switchbackValidatedView(value reflect.Value, path map[switchbackContainer]b
 	if switchbackOpaque(value) || value.Type() == jsonNumberType {
 		// encoding/json does not bound nesting, so the encoding's own
 		// containers spend what is left of this value's depth budget.
-		var encoded, err = json.Marshal(jsonElement(value).Interface())
+		var encoded []byte
+		var err error
+		// A map element of a text-marshaler interface type keeps that declared
+		// interface, as encoding/json does, even if its dynamic value also
+		// implements json.Marshaler.
+		if value.Kind() == reflect.Interface && value.Type().Implements(textMarshalerType) && !value.Type().Implements(jsonMarshalerType) {
+			var text, textErr = value.Interface().(encoding.TextMarshaler).MarshalText()
+			if textErr != nil {
+				err = textErr
+			} else {
+				encoded, err = json.Marshal(string(text))
+			}
+		} else {
+			encoded, err = json.Marshal(jsonElement(value).Interface())
+		}
 		if err != nil || jsonNestingDepth(encoded) > switchbackMaxDepth-depth {
 			return reflect.Value{}, false
 		}
@@ -373,15 +388,16 @@ func switchbackValidatedView(value reflect.Value, path map[switchbackContainer]b
 	}
 	if value.Kind() == reflect.Map {
 		var object = make(map[string]interface{}, value.Len())
-		var it = value.MapRange()
-		for it.Next() {
-			var element, ok = prepare(it.Value())
+		var keys = value.MapKeys()
+		sort.Slice(keys, func(i, j int) bool { return keys[i].String() < keys[j].String() })
+		for _, key := range keys {
+			var element, ok = prepare(value.MapIndex(key))
 			if !ok {
 				return reflect.Value{}, false
 			}
 			// Keep original names so switchbackStep can detect collisions
 			// between their published UTF-8 spellings.
-			object[it.Key().String()] = element
+			object[key.String()] = element
 		}
 		return reflect.ValueOf(object), true
 	}
