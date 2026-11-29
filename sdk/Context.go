@@ -1751,6 +1751,7 @@ var (
 	// beforeAbsentSwitchbackSeal runs between retiring an absent switchback
 	// slot and sealing its unclaimed exposure.
 	beforeAbsentSwitchbackSeal func(*cachedAssignment)
+	beforeSilentAdmission      func()
 )
 
 // beforeSettleClaim, when set by a test, runs before each claim in
@@ -1930,8 +1931,14 @@ func (c *Context) admit(assignment *Assignment, entry *cachedAssignment, ruleOve
 	at *clockReading) exposureStatus {
 	if holdouts == nil {
 		if slot.isSilent() {
-			// A silent no-unit slot retired by SetUnit after this read
-			// claimed it was never published; serve its replacement.
+			if beforeSilentAdmission != nil {
+				beforeSilentAdmission()
+			}
+			// Linearize a valid silent admission with SetUnit retirement.
+			// Retirement before this lock retries; admission before retirement
+			// completes a valid decision while the source was still absent.
+			c.EventLock_.Lock()
+			defer c.EventLock_.Unlock()
 			if entry != nil && entry.retirement.Load() {
 				return exposureRetired
 			}

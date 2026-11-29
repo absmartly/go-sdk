@@ -459,3 +459,12 @@ func TestSwitchbackPath_PreparesNativeMapMembersAsEncodingJSON(t *testing.T) {
 	var nilSlice = map[string]interface{}{"city": "porto", "list": []encoding.TextMarshaler{nil}}
 	expectValue(t, "porto", parseSwitchbackPath("geo/city").resolveAttribute(nilSlice))
 }
+
+type sbNilText struct{ value string }
+
+func (v *sbNilText) MarshalText() ([]byte, error) { return []byte(v.value), nil }
+
+func TestSwitchbackPath_TypedNilDeclaredTextMarshalerFailsClosed(t *testing.T) {
+	var value = map[string]encoding.TextMarshaler{"city": (*sbNilText)(nil)}
+	expectValue(t, "", parseSwitchbackPath("geo/city").resolveAttribute(value))
+}

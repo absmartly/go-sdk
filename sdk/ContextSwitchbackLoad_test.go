@@ -989,23 +989,55 @@ func TestSwitchbackLoad_ClaimBetweenAbsentRetireAndSealRetries(t *testing.T) {
 	var held = h.ctx.getAssignment("exp_sb")
 	var armed = true
 	var at = clockReading{clock: h.ctx.Clock_}
-	var status exposureStatus
+	var status = make(chan exposureStatus, 1)
+	var claimed = make(chan struct{})
+	beforeSilentAdmission = func() { close(claimed) }
 	beforeAbsentSwitchbackSeal = func(entry *cachedAssignment) {
 		if armed && entry == held {
 			armed = false
-			status = h.ctx.queueExposureAt(held.assignment, held, &at)
+			go func() { status <- h.ctx.queueExposureAt(held.assignment, held, &at) }()
+			select {
+			case <-claimed:
+			case <-time.After(time.Second):
+				t.Error("claim did not reach admission")
+			}
 		}
 	}
-	defer func() { beforeAbsentSwitchbackSeal = nil }()
+	defer func() { beforeAbsentSwitchbackSeal, beforeSilentAdmission = nil, nil }()
 	if err := h.ctx.SetUnit(sbUnitType, sbUID); err != nil {
 		t.Fatal(err)
 	}
 	if armed {
 		t.Fatal("seal hook did not run")
 	}
-	if status != exposureRetired {
-		t.Fatalf("claim status %v, want retired", status)
+	select {
+	case got := <-status:
+		if got != exposureRetired {
+			t.Fatalf("claim status %v, want retired", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("admission did not complete")
 	}
+	beforeSilentAdmission = nil
 	expectInt(t, sbExpected2Arms[0], h.treatment("exp_sb"))
+	h.expectPending(1)
+}
+
+func TestSwitchbackLoad_ClaimBeforeAbsentRetirementRetries(t *testing.T) {
+	var h = sbCreateAt(t, sbAnchor+5, map[string]string{}, sbData(sbDefault(2, sbHour)))
+	var armed = true
+	beforeSilentAdmission = func() {
+		if armed {
+			armed = false
+			if err := h.ctx.SetUnit(sbUnitType, sbUID); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	defer func() { beforeSilentAdmission = nil }()
+	expectInt(t, sbExpected2Arms[0], h.treatment("exp_sb"))
+	if armed {
+		t.Fatal("admission hook did not run")
+	}
 	h.expectPending(1)
 }
