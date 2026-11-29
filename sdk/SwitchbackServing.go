@@ -329,7 +329,7 @@ func switchbackValidatedView(value reflect.Value, path map[switchbackContainer]b
 		// A map element of a text-marshaler interface type keeps that declared
 		// interface, as encoding/json does, even if its dynamic value also
 		// implements json.Marshaler.
-		if value.Kind() == reflect.Interface && value.Type().Implements(textMarshalerType) && !value.Type().Implements(jsonMarshalerType) {
+		if value.Kind() == reflect.Interface && !value.IsNil() && value.Type().Implements(textMarshalerType) && !value.Type().Implements(jsonMarshalerType) {
 			var text, textErr = value.Interface().(encoding.TextMarshaler).MarshalText()
 			if textErr != nil {
 				err = textErr

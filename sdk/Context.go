@@ -1274,6 +1274,9 @@ func (c *Context) evictAssignmentMissingUnit(st *contextState, slot assignmentSl
 			// unit, instead of serving the superseded non-participant.
 			c.EventLock_.Lock()
 			entry.retirement.Store(true)
+			if beforeAbsentSwitchbackSeal != nil {
+				beforeAbsentSwitchbackSeal(entry)
+			}
 			// A read may already hold this silent slot. Seal an unclaimed
 			// flag so its admission retries with the newly linked unit.
 			assignment.Exposed.CompareAndSwap(false, true)
@@ -1745,6 +1748,9 @@ var (
 	beforeEvictionClaim    func(*cachedAssignment)
 	beforeReplacementClaim func(*cachedAssignment)
 	afterReplacementClaim  func(*cachedAssignment)
+	// beforeAbsentSwitchbackSeal runs between retiring an absent switchback
+	// slot and sealing its unclaimed exposure.
+	beforeAbsentSwitchbackSeal func(*cachedAssignment)
 )
 
 // beforeSettleClaim, when set by a test, runs before each claim in
@@ -1897,7 +1903,7 @@ func (c *Context) admitExposureAt(assignment *Assignment, entry *cachedAssignmen
 		// handed out is remembered by its exposed flag.
 		ruleOverride = st.ruleIdentities.contains(assignment.Exposed)
 	}
-	var status = c.admit(assignment, ruleOverride, holdouts, slot, at)
+	var status = c.admit(assignment, entry, ruleOverride, holdouts, slot, at)
 	if status == exposureRejected {
 		if c.ContextLock_ == nil {
 			// A literal without ContextLock_ has no cache to update.
@@ -1920,10 +1926,15 @@ func (c *Context) admitExposureAt(assignment *Assignment, entry *cachedAssignmen
 // are the switchback slot (nil for a unit experiment) and the reading that
 // resolved it: a silent switchback resolution publishes nothing, and a
 // switchback exposure carries the reading of its period.
-func (c *Context) admit(assignment *Assignment, ruleOverride bool, holdouts *assignmentHoldouts, slot *switchbackSlot,
+func (c *Context) admit(assignment *Assignment, entry *cachedAssignment, ruleOverride bool, holdouts *assignmentHoldouts, slot *switchbackSlot,
 	at *clockReading) exposureStatus {
 	if holdouts == nil {
 		if slot.isSilent() {
+			// A silent no-unit slot retired by SetUnit after this read
+			// claimed it was never published; serve its replacement.
+			if entry != nil && entry.retirement.Load() {
+				return exposureRetired
+			}
 			return exposureQueued
 		}
 		if !c.enqueueExposure(assignment, ruleOverride, c.exposedAt(slot, at)) {

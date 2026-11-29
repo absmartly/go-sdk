@@ -981,3 +981,31 @@ func TestSwitchbackLoad_UnservableScheduleKeepsEarlierFullOnDecision(t *testing.
 	expectInt(t, 1, h.treatment("exp_sb"))
 	h.expectPending(1)
 }
+
+// A read can claim between the absent slot's retirement and seal. It must
+// observe retirement first and retry with the newly linked unit.
+func TestSwitchbackLoad_ClaimBetweenAbsentRetireAndSealRetries(t *testing.T) {
+	var h = sbCreateAt(t, sbAnchor+5, map[string]string{}, sbData(sbDefault(2, sbHour)))
+	var held = h.ctx.getAssignment("exp_sb")
+	var armed = true
+	var at = clockReading{clock: h.ctx.Clock_}
+	var status exposureStatus
+	beforeAbsentSwitchbackSeal = func(entry *cachedAssignment) {
+		if armed && entry == held {
+			armed = false
+			status = h.ctx.queueExposureAt(held.assignment, held, &at)
+		}
+	}
+	defer func() { beforeAbsentSwitchbackSeal = nil }()
+	if err := h.ctx.SetUnit(sbUnitType, sbUID); err != nil {
+		t.Fatal(err)
+	}
+	if armed {
+		t.Fatal("seal hook did not run")
+	}
+	if status != exposureRetired {
+		t.Fatalf("claim status %v, want retired", status)
+	}
+	expectInt(t, sbExpected2Arms[0], h.treatment("exp_sb"))
+	h.expectPending(1)
+}

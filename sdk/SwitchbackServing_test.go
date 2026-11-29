@@ -431,6 +431,11 @@ type sbTextFirst struct{}
 func (sbTextFirst) MarshalText() ([]byte, error) { return []byte("porto"), nil }
 func (sbTextFirst) MarshalJSON() ([]byte, error) { return []byte(`"lisbon"`), nil }
 
+type sbTextAndJSON interface {
+	encoding.TextMarshaler
+	json.Marshaler
+}
+
 type sbChangingText struct{ calls int }
 
 func (v *sbChangingText) MarshalText() ([]byte, error) {
@@ -443,8 +448,14 @@ func (v *sbChangingText) MarshalText() ([]byte, error) {
 func TestSwitchbackPath_PreparesNativeMapMembersAsEncodingJSON(t *testing.T) {
 	var declared = map[string]encoding.TextMarshaler{"city": sbTextFirst{}}
 	expectValue(t, "porto", parseSwitchbackPath("geo/city").resolveAttribute(declared))
+	var both = map[string]sbTextAndJSON{"city": sbTextFirst{}}
+	expectValue(t, "lisbon", parseSwitchbackPath("geo/city").resolveAttribute(both))
 	var shared = &sbChangingText{}
 	var aliases = map[string]encoding.TextMarshaler{"b": shared, "a": shared}
 	expectValue(t, "second", parseSwitchbackPath("geo/b").resolveAttribute(aliases))
 	expectValue(t, 2, shared.calls)
+	var nilMap = map[string]encoding.TextMarshaler{"city": sbTextFirst{}, "other": nil}
+	expectValue(t, "porto", parseSwitchbackPath("geo/city").resolveAttribute(nilMap))
+	var nilSlice = map[string]interface{}{"city": "porto", "list": []encoding.TextMarshaler{nil}}
+	expectValue(t, "porto", parseSwitchbackPath("geo/city").resolveAttribute(nilSlice))
 }
