@@ -1042,7 +1042,7 @@ func TestSwitchback_PerPeriodCacheIsBounded(t *testing.T) {
 		h.at(sbAnchor + i*sbHour).treatment("exp_sb")
 	}
 	h.ctx.ContextLock_.RLock()
-	expectInt(t, 2, len(h.ctx.state().assignmentCache_))
+	expectInt(t, 2, len(h.ctx.state().switchbackCache_))
 	expectValue(t, []int64{48, 49}, h.ctx.state().switchbackEpochs_["exp_sb"].periods)
 	h.ctx.ContextLock_.RUnlock()
 	h.expectPending(50)
@@ -1214,7 +1214,7 @@ func TestSwitchback_GridRefreshToALowerIndexExposesOnce(t *testing.T) {
 	h.expectPending(3)
 	h.ctx.ContextLock_.RLock()
 	defer h.ctx.ContextLock_.RUnlock()
-	expectInt(t, 1, len(h.ctx.state().assignmentCache_))
+	expectInt(t, 1, len(h.ctx.state().switchbackCache_))
 	expectValue(t, []int64{0}, h.ctx.state().switchbackEpochs_["exp_sb"].periods)
 }
 

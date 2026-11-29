@@ -2,9 +2,10 @@ package sdk
 
 import (
 	"reflect"
+	"runtime"
 	"sort"
-	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/absmartly/go-sdk/sdk/internal"
 	"github.com/absmartly/go-sdk/sdk/jsonmodels"
@@ -63,19 +64,26 @@ type assignmentSlot struct {
 	hasPeriod bool
 }
 
-func switchbackSlotKey(experimentName string, period int64) string {
-	return experimentName + switchbackKeySeparator + strconv.FormatInt(period, 10)
+// assignmentForSlot keeps period slots in their own typed namespace. Ordinary
+// names are unrestricted strings, so no string delimiter can separate them
+// from period keys. The ordinary warmed lookup still uses assignmentCache_
+// directly and never pays for a composite key or a second map lookup.
+func (st *contextState) assignmentForSlot(slot assignmentSlot) *cachedAssignment {
+	if slot.hasPeriod {
+		return st.switchbackCache_[slot]
+	}
+	return st.assignmentCache_[slot.key]
 }
 
-// periodSlotKey is switchbackSlotKey for the definition's experiment, built
-// once per period rather than on every read.
-func (d *switchbackDefinition) periodSlotKey(experimentName string, period int64) string {
-	if cached, _ := d.slotKey.Load().(*switchbackSlotKeyCache); cached != nil && cached.period == period {
-		return cached.key
+func (st *contextState) cacheAssignment(slot assignmentSlot, entry *cachedAssignment) {
+	if slot.hasPeriod {
+		if st.switchbackCache_ == nil {
+			st.switchbackCache_ = map[assignmentSlot]*cachedAssignment{}
+		}
+		st.switchbackCache_[slot] = entry
+	} else {
+		st.assignmentCache_[slot.key] = entry
 	}
-	var key = switchbackSlotKey(experimentName, period)
-	d.slotKey.Store(&switchbackSlotKeyCache{period: period, key: key})
-	return key
 }
 
 // assignmentSlotFor is the slot an experiment resolves to at the clock
@@ -85,7 +93,7 @@ func assignmentSlotFor(experimentName string, indexed *indexedExperiment, at *cl
 		return assignmentSlot{key: experimentName}
 	}
 	if period, ok := currentSwitchbackPeriod(indexed, at.now()); ok {
-		return assignmentSlot{key: indexed.switchback.periodSlotKey(experimentName, period), period: period, hasPeriod: true}
+		return assignmentSlot{key: experimentName, period: period, hasPeriod: true}
 	}
 	return assignmentSlot{key: experimentName}
 }
@@ -120,6 +128,42 @@ func currentSwitchbackPeriod(indexed *indexedExperiment, now int64) (int64, bool
 		return 0, false
 	}
 	return floorDiv(now-startAt, *data.SwitchbackPeriodMs), true
+}
+
+// switchbackAssignmentIdentities pins resolution identity, not exposure
+// identity: equivalent rebuilds deduplicate through the same Exposed flag but
+// have different resolvedAt readings. Numeric keys do not keep caller copies
+// alive. A finalizer captures only this standalone registry (never the context,
+// assignment or cache), so abandoned copies and contexts do not form a cycle.
+// Values retain only immutable slot metadata, not assignments or variant data;
+// cachedEntryFor still requires its shared claim in the bounded slot window.
+type switchbackAssignmentIdentities struct {
+	mu    sync.Mutex
+	slots map[uintptr]*switchbackSlot
+}
+
+func (r *switchbackAssignmentIdentities) remember(assignment *Assignment, slot *switchbackSlot) {
+	var id = reflect.ValueOf(assignment).Pointer()
+	r.mu.Lock()
+	r.slots[id] = slot
+	r.mu.Unlock()
+	runtime.SetFinalizer(assignment, func(*Assignment) {
+		r.mu.Lock()
+		delete(r.slots, id)
+		r.mu.Unlock()
+	})
+}
+
+func (r *switchbackAssignmentIdentities) slot(assignment *Assignment) *switchbackSlot {
+	if r == nil {
+		return nil
+	}
+	var id = reflect.ValueOf(assignment).Pointer()
+	r.mu.Lock()
+	var slot = r.slots[id]
+	r.mu.Unlock()
+	runtime.KeepAlive(assignment)
+	return slot
 }
 
 // switchbackSlot is a switchback assignment's serving resolution and the
@@ -243,10 +287,10 @@ func (c *Context) dropSwitchbackEpoch(st *contextState, experimentName string) {
 	}
 	delete(st.switchbackEpochs_, experimentName)
 	for _, period := range epoch.periods {
-		c.retireSwitchbackSlot(st, experimentName, switchbackSlotKey(experimentName, period))
+		c.retireSwitchbackSlot(st, experimentName, assignmentSlot{key: experimentName, period: period, hasPeriod: true})
 	}
 	if entry := st.assignmentCache_[experimentName]; entry != nil && entry.switchback != nil {
-		c.retireSwitchbackSlot(st, experimentName, experimentName)
+		c.retireSwitchbackSlot(st, experimentName, assignmentSlot{key: experimentName})
 	}
 }
 
@@ -276,7 +320,7 @@ func (c *Context) claimRetiredSwitchback(entry *cachedAssignment) {
 // holds ContextLock_ for writing.
 func (c *Context) retireAcrossRandomization(st *contextState, experimentName string, slot assignmentSlot, entry *cachedAssignment) {
 	if entry.switchback != nil {
-		if old, found := st.assignmentCache_[experimentName]; found && slot.key != experimentName &&
+		if old, found := st.assignmentCache_[experimentName]; found && slot.hasPeriod &&
 			old.switchback == nil {
 			if old.holdouts != nil {
 				c.claimRetiredSwitchback(old)
@@ -302,12 +346,16 @@ func (c *Context) retireAcrossRandomization(st *contextState, experimentName str
 // exposure is stamped within the slot's period. The exposed flag is left
 // alone, so a read that resolved the slot just before it was removed still
 // exposes it. The caller holds ContextLock_ for writing.
-func (c *Context) retireSwitchbackSlot(st *contextState, experimentName string, key string) {
-	var entry, found = st.assignmentCache_[key]
-	if !found {
+func (c *Context) retireSwitchbackSlot(st *contextState, experimentName string, slot assignmentSlot) {
+	var entry = st.assignmentForSlot(slot)
+	if entry == nil {
 		return
 	}
-	delete(st.assignmentCache_, key)
+	if slot.hasPeriod {
+		delete(st.switchbackCache_, slot)
+	} else {
+		delete(st.assignmentCache_, slot.key)
+	}
 	if st.retiredSwitchbackSlots_ == nil {
 		st.retiredSwitchbackSlots_ = map[string][]*cachedAssignment{}
 	}
@@ -347,7 +395,7 @@ func (st *contextState) switchbackClaimHeld(experimentName string, expired *cach
 	}
 	if epoch := st.switchbackEpochs_[experimentName]; epoch != nil {
 		for _, period := range epoch.periods {
-			if entry := st.assignmentCache_[switchbackSlotKey(experimentName, period)]; entry != nil && entry.assignment.Exposed == flag {
+			if entry := st.switchbackCache_[assignmentSlot{key: experimentName, period: period, hasPeriod: true}]; entry != nil && entry.assignment.Exposed == flag {
 				return true
 			}
 		}
@@ -386,7 +434,7 @@ func (c *Context) retainSwitchbackSlot(st *contextState, experimentName string, 
 		if epoch.periods[0] == slot.period {
 			evict = 1
 		}
-		c.retireSwitchbackSlot(st, experimentName, switchbackSlotKey(experimentName, epoch.periods[evict]))
+		c.retireSwitchbackSlot(st, experimentName, assignmentSlot{key: experimentName, period: epoch.periods[evict], hasPeriod: true})
 		epoch.periods = append(epoch.periods[:evict], epoch.periods[evict+1:]...)
 	}
 }

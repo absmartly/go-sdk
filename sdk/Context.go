@@ -143,6 +143,9 @@ type contextState struct {
 	// assignmentCache_ holds the assignments by experiment name. Guarded by
 	// ContextLock_: entries are only written under the write lock.
 	assignmentCache_ map[string]*cachedAssignment
+	// switchbackCache_ holds only period slots, separate from unrestricted
+	// ordinary experiment names. Created on first use; guarded by ContextLock_.
+	switchbackCache_ map[assignmentSlot]*cachedAssignment
 	ruleIdentities   *ruleAssignmentIdentities
 
 	// holdoutArms_ holds each holdout's arm per unit type, so every
@@ -167,6 +170,11 @@ type contextState struct {
 	// QueueExposure still finds the slot of an assignment a caller holds.
 	// Guarded by ContextLock_.
 	retiredSwitchbackSlots_ map[string][]*cachedAssignment
+
+	// switchbackAssignments_ distinguishes public resolution copies even when
+	// equivalent rebuilds share Exposed. Weak identities never retain callers.
+	// The registry pointer is guarded by ContextLock_.
+	switchbackAssignments_ *switchbackAssignmentIdentities
 
 	// audiences caches the usable parses of the built-in deserializer, whose
 	// output is fresh on every call. A custom deserializer's result is used
@@ -1237,60 +1245,37 @@ func (c *Context) setUnit(unitType string, uid interface{}) error {
 // writing.
 func (c *Context) evictAssignmentsMissingUnit(st *contextState, unitType string) {
 	for name, entry := range st.assignmentCache_ {
-		var assignment = entry.assignment
-		if entry.switchback != nil && entry.switchback.serving.status == switchbackAbsent {
-			// A unit no serving source reads leaves the slot as it is.
-			if indexed := st.indexedExperiment(assignment.Name); indexed == nil || indexed.switchback == nil ||
-				!c.switchbackServingUnitSet(indexed) {
-				continue
-			}
-			// A switchback resolved before any linked unit was set is
-			// resolved again now that one may be. One that is not overridden
-			// never published anything, so it is dropped even if exposed. An
-			// overridden one is evicted like any entry missing its unit:
-			// retired before it is claimed, under EventLock_, so a read that
-			// resolved it and loses the claim resolves again and exposes the
-			// replacement; an exposed one is kept.
-			var evict = !assignment.Overridden
-			if evict {
-				// Never published, so retiring it loses nothing: a read already
-				// holding it sees the retirement and resolves again with the
-				// unit, instead of serving the superseded non-participant.
-				entry.retirement.Store(true)
-			} else {
-				c.EventLock_.Lock()
-				var retired = entry.retirement.Swap(true)
-				if beforeEvictionClaim != nil {
-					beforeEvictionClaim(entry)
-				}
-				evict = assignment.Exposed.CompareAndSwap(false, true)
-				if evict && afterEvictionClaim != nil {
-					afterEvictionClaim(entry)
-				}
-				if !evict {
-					entry.retirement.Store(retired)
-				}
-				c.EventLock_.Unlock()
-			}
-			if evict {
-				c.retireSwitchbackSlot(st, assignment.Name, name)
-				delete(c.AssignmentCache, assignment.Name)
-			}
-			continue
+		c.evictAssignmentMissingUnit(st, assignmentSlot{key: name}, entry, unitType)
+	}
+	for slot, entry := range st.switchbackCache_ {
+		c.evictAssignmentMissingUnit(st, slot, entry, unitType)
+	}
+}
+
+func (c *Context) evictAssignmentMissingUnit(st *contextState, slot assignmentSlot, entry *cachedAssignment, unitType string) {
+	var assignment = entry.assignment
+	if entry.switchback != nil && entry.switchback.serving.status == switchbackAbsent {
+		// A unit no serving source reads leaves the slot as it is.
+		if indexed := st.indexedExperiment(assignment.Name); indexed == nil || indexed.switchback == nil ||
+			!c.switchbackServingUnitSet(indexed) {
+			return
 		}
-		if assignment.UnitType != unitType {
-			continue
-		}
-		if !entry.missingUnit() {
-			continue
-		}
-		// Retired before the exposed flag is set, as a replacement does,
-		// so a read whose claim loses to this eviction always sees the
-		// retirement and resolves again with the unit. An exposed or
-		// claimed assignment is kept, and stays unretired.
-		var evict = !assignment.Exposed.Load().(bool)
+		// A switchback resolved before any linked unit was set is
+		// resolved again now that one may be. One that is not overridden
+		// never published anything, so it is dropped even if exposed. An
+		// overridden one is evicted like any entry missing its unit:
+		// retired before it is claimed, under EventLock_, so a read that
+		// resolved it and loses the claim resolves again and exposes the
+		// replacement; an exposed one is kept.
+		var evict = !assignment.Overridden
 		if evict {
+			// Never published, so retiring it loses nothing: a read already
+			// holding it sees the retirement and resolves again with the
+			// unit, instead of serving the superseded non-participant.
 			entry.retirement.Store(true)
+		} else {
+			c.EventLock_.Lock()
+			var retired = entry.retirement.Swap(true)
 			if beforeEvictionClaim != nil {
 				beforeEvictionClaim(entry)
 			}
@@ -1299,15 +1284,49 @@ func (c *Context) evictAssignmentsMissingUnit(st *contextState, unitType string)
 				afterEvictionClaim(entry)
 			}
 			if !evict {
-				// Claimed meanwhile by a read already past the lock-free CAS:
-				// that read holds the claim and admits it; keep the entry.
-				entry.retirement.Store(false)
+				entry.retirement.Store(retired)
 			}
+			c.EventLock_.Unlock()
 		}
 		if evict {
-			delete(st.assignmentCache_, name)
-			delete(c.AssignmentCache, name)
+			c.retireSwitchbackSlot(st, assignment.Name, slot)
+			delete(c.AssignmentCache, assignment.Name)
 		}
+		return
+	}
+	if assignment.UnitType != unitType {
+		return
+	}
+	if !entry.missingUnit() {
+		return
+	}
+	// Retired before the exposed flag is set, as a replacement does,
+	// so a read whose claim loses to this eviction always sees the
+	// retirement and resolves again with the unit. An exposed or
+	// claimed assignment is kept, and stays unretired.
+	var evict = !assignment.Exposed.Load().(bool)
+	if evict {
+		entry.retirement.Store(true)
+		if beforeEvictionClaim != nil {
+			beforeEvictionClaim(entry)
+		}
+		evict = assignment.Exposed.CompareAndSwap(false, true)
+		if evict && afterEvictionClaim != nil {
+			afterEvictionClaim(entry)
+		}
+		if !evict {
+			// Claimed meanwhile by a read already past the lock-free CAS:
+			// that read holds the claim and admits it; keep the entry.
+			entry.retirement.Store(false)
+		}
+	}
+	if evict {
+		if slot.hasPeriod {
+			delete(st.switchbackCache_, slot)
+		} else {
+			delete(st.assignmentCache_, slot.key)
+		}
+		delete(c.AssignmentCache, assignment.Name)
 	}
 }
 
@@ -1764,7 +1783,13 @@ func (c *Context) QueueExposure(assignment *Assignment) {
 		var st = c.state()
 		c.ContextLock_.RLock()
 		entry = st.cachedEntryFor(assignment)
+		// A caller-held resolution with no remaining shared claim in the
+		// bounded slot window must not fall back to a unit exposure.
+		var expired = entry == nil && st.switchbackAssignments_.slot(assignment) != nil
 		c.ContextLock_.RUnlock()
+		if expired {
+			return
+		}
 	}
 	c.queueExposure(assignment, entry)
 }
@@ -1773,21 +1798,38 @@ func (c *Context) QueueExposure(assignment *Assignment) {
 // experiment's slot, one of its switchback period slots, or a removed
 // switchback slot a caller may still hold. The caller holds ContextLock_.
 func (st *contextState) cachedEntryFor(assignment *Assignment) *cachedAssignment {
-	if entry, found := st.assignmentCache_[assignment.Name]; found && entry.assignment.Exposed == assignment.Exposed {
+	var resolution = st.switchbackAssignments_.slot(assignment)
+	var shared *cachedAssignment
+	var matches = func(entry *cachedAssignment) bool {
+		if entry == nil || entry.assignment.Exposed != assignment.Exposed {
+			return false
+		}
+		shared = entry
+		return resolution == nil || entry.switchback == resolution
+	}
+	if entry := st.assignmentCache_[assignment.Name]; matches(entry) {
 		return entry
 	}
 	if epoch := st.switchbackEpochs_[assignment.Name]; epoch != nil {
 		for _, period := range epoch.periods {
-			var entry = st.assignmentCache_[switchbackSlotKey(assignment.Name, period)]
-			if entry != nil && entry.assignment.Exposed == assignment.Exposed {
+			var entry = st.switchbackCache_[assignmentSlot{key: assignment.Name, period: period, hasPeriod: true}]
+			if matches(entry) {
 				return entry
 			}
 		}
 	}
 	for _, entry := range st.retiredSwitchbackSlots_[assignment.Name] {
-		if entry.assignment.Exposed == assignment.Exposed {
+		if matches(entry) {
 			return entry
 		}
+	}
+	if shared != nil && resolution != nil {
+		// An equivalent rebuild can outlive the original entry's bounded
+		// retention window. It still owns this claim, but not its timestamp.
+		// Borrow only its admission/retirement metadata, never mutate it.
+		var entry = *shared
+		entry.switchback = resolution
+		return &entry
 	}
 	return nil
 }
@@ -2869,8 +2911,8 @@ func (c *Context) validCachedAssignment(st *contextState, experimentName string,
 // main and v1.1.1 expose what the read resolved; the next read applies it.
 func (c *Context) validCachedAssignmentFor(st *contextState, experimentName string, indexed *indexedExperiment, slot assignmentSlot,
 	ignoreCustom bool, parse *audienceParse) (*cachedAssignment, *experimentRules, assignmentState) {
-	var entry, found = st.assignmentCache_[slot.key]
-	if !found {
+	var entry = st.assignmentForSlot(slot)
+	if entry == nil {
 		return nil, nil, assignmentStale
 	}
 	var rules, state = c.validEntry(st, experimentName, indexed, entry, ignoreCustom, parse)
@@ -3121,7 +3163,18 @@ func (c *Context) keepExposedRuleAssignment(indexed *indexedExperiment, previous
 // on it), the Variables map and the TrafficSplit slice; treat those as
 // read-only.
 func (c *Context) GetAssignment(experimentName string) *Assignment {
-	var assignment = *c.getAssignment(experimentName).assignment
+	var entry = c.getAssignment(experimentName)
+	var assignment = *entry.assignment
+	if entry.switchback != nil {
+		c = c.live()
+		var st = c.state()
+		c.ContextLock_.Lock()
+		if st.switchbackAssignments_ == nil {
+			st.switchbackAssignments_ = &switchbackAssignmentIdentities{slots: map[uintptr]*switchbackSlot{}}
+		}
+		st.switchbackAssignments_.remember(&assignment, entry.switchback)
+		c.ContextLock_.Unlock()
+	}
 	return &assignment
 }
 
@@ -3470,13 +3523,13 @@ func (c *Context) buildAssignmentLocked(st *contextState, experimentName string,
 	if previous != nil && previous.switchback != nil {
 		// Same-period revalidation replaces a slot too. Preserve its metadata
 		// for QueueExposure on an Assignment the caller still holds.
-		c.retireSwitchbackSlot(st, experimentName, slot.key)
+		c.retireSwitchbackSlot(st, experimentName, slot)
 	}
 	c.retireAcrossRandomization(st, experimentName, slot, entry)
 	if entry.ruleOverride {
 		st.ruleIdentities.remember(assignment.Exposed)
 	}
-	st.assignmentCache_[slot.key] = entry
+	st.cacheAssignment(slot, entry)
 	if entry.switchback != nil {
 		c.retainSwitchbackSlot(st, experimentName, indexed, slot)
 	}
