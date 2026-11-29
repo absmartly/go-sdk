@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/absmartly/go-sdk/sdk/jsonmodels"
@@ -44,10 +45,16 @@ func TestSwitchbackDeserialize_AllFieldsInDeclaredOrder(t *testing.T) {
 }
 
 func TestSwitchbackDeserialize_WithoutSwitchbackFieldsLeavesThemUnset(t *testing.T) {
-	var raw, _ = os.ReadFile("testAssets/context.json")
-	var data, err = DefaultContextDataDeserializer{}.Deserialize(raw)
+	var raw, err = os.ReadFile("testAssets/context.json")
 	if err != nil {
 		t.Fatal(err)
+	}
+	data, err := DefaultContextDataDeserializer{}.Deserialize(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data.Experiments) == 0 {
+		t.Fatal("fixture decoded no experiments")
 	}
 	for _, experiment := range data.Experiments {
 		var unset = experiment
@@ -120,10 +127,25 @@ func TestSwitchbackDeserialize_MalformedAllowListIsServedAsIneligible(t *testing
 		"split":[0.5,0.5],"trafficSeedHi":1,"trafficSeedLo":2,"trafficSplit":[0,1],"variants":[{"name":"A"},{"name":"B"}],
 		"randomizationType":"switchback","switchbackClusters":{"store_id":"store_key"},"switchbackClusterValues":"store-42",
 		"switchbackStartAt":1767225600000,"switchbackPeriodMs":3600000}]}`
-	var data, _ = DefaultContextDataDeserializer{}.Deserialize([]byte(payload))
+	var data, err = DefaultContextDataDeserializer{}.Deserialize([]byte(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
 	var h = sbCreate(t, data)
 	expectInt(t, 0, h.at(sbAnchor+sbHour).treatment("exp_sb"))
 	h.expectPending(0)
+	var eligiblePayload = strings.Replace(payload, `"switchbackClusterValues":"store-42"`, `"switchbackClusterValues":["store-42"]`, 1)
+	eligible, err := DefaultContextDataDeserializer{}.Deserialize([]byte(eligiblePayload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var control = sbCreate(t, eligible)
+	control.at(sbAnchor + sbHour).treatment("exp_sb")
+	control.expectPending(1)
+	if !queuedExposures(control.ctx)[0].Eligible {
+		t.Fatal("valid allow-list control was ineligible")
+	}
+
 }
 
 // Forward compatibility: unknown fields inside a switchback experiment and
@@ -166,7 +188,10 @@ func TestSwitchbackDeserialize_StandardDecoderReadsTheModel(t *testing.T) {
 // A payload without switchbacks decodes with no more allocations than the
 // fields it has, and a context serving it never creates switchback state.
 func TestSwitchback_PayloadWithoutSwitchbacksCostsNothing(t *testing.T) {
-	var raw, _ = os.ReadFile("testAssets/context.json")
+	var raw, err = os.ReadFile("testAssets/context.json")
+	if err != nil {
+		t.Fatal(err)
+	}
 	var withoutFields = func() {
 		var wire wireExperiment
 		var experiment jsonmodels.Experiment
@@ -259,7 +284,10 @@ func TestSwitchback_SlotKeyCacheFollowsThePeriod(t *testing.T) {
 // TestHoldout_PublishWithoutHoldoutsIsUnchanged), and the same payload with
 // randomizationType "unit" on every experiment publishes the same bytes.
 func TestSwitchback_ExplicitUnitRandomizationPublishesTheSameBytes(t *testing.T) {
-	var raw, _ = os.ReadFile("testAssets/context.json")
+	var raw, err = os.ReadFile("testAssets/context.json")
+	if err != nil {
+		t.Fatal(err)
+	}
 	var data, _ = DefaultContextDataDeserializer{}.Deserialize(raw)
 	var unit = jsonmodels.ContextData{Experiments: append([]jsonmodels.Experiment(nil), data.Experiments...)}
 	for i := range unit.Experiments {

@@ -661,11 +661,19 @@ before the exposure is published or while a rejected exposure is queued again:
 the arm cached at the first read stays for the rest of the period, and the
 change takes effect from the next period. Set the cluster attributes before
 the first read of each period. Payloads without switchback
-experiments are served and published exactly as before, and cached reads and
+experiments are served and published as before, except for the `json.Number`
+condition changes listed in the v1.4.0 CHANGELOG, and cached reads and
 exposures allocate as before (`jsonmodels.Experiment` is a little wider: it
 carries the switchback fields). An attribute value with its own `MarshalJSON` or `MarshalText` is read
 through that encoding under the context lock, so the marshaler must not call
 back into the context.
+
+**Source compatibility when upgrading from v1.3.0:** serving behaviour is
+separate from Go source compatibility. The additional wire fields make unkeyed
+(positional) `jsonmodels.Experiment{...}` literals fail to compile, including
+in applications using only unit experiments. Convert them to keyed literals,
+for example `jsonmodels.Experiment{Id: id, Name: name, ...}`. The released
+`jsonmodels.ContextData` layout is unchanged.
 
 ### Custom Assignments
 

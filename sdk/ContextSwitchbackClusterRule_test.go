@@ -210,10 +210,28 @@ func TestSwitchbackClusterRule_ASecondUidOfOneTypeIsRejected(t *testing.T) {
 	if err := h.ctx.SetUnit(crSession, "x2"); err == nil {
 		t.Fatal("a second session_id uid was accepted")
 	}
-	var assignment = crSbc(t, crDefault(), map[string]interface{}{"session_store": "s-17"}, map[string]string{crSession: "x1"})
-	if !assignment.eligible || assignment.variant != crScheduled("s-17") {
-		t.Fatalf("%+v", assignment)
+	h.setAttribute("session_store", "s-17")
+	expectInt(t, crScheduled("s-17"), h.treatment(crDefault().Name))
+	if got := h.ctx.Units_[crSession]; got != "x1" {
+		t.Fatalf("rejected SetUnit changed uid to %v", got)
 	}
+	var events = h.publishEvents()
+	if len(events) != 1 {
+		t.Fatalf("published %d events", len(events))
+	}
+	var found bool
+	for _, unit := range events[0].Units {
+		if unit.Type == crSession {
+			found = true
+			if unit.Uid != string(hashUnitBytes("x1")) {
+				t.Fatalf("published uid %q", unit.Uid)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("session uid absent from publish")
+	}
+
 }
 
 func TestSwitchbackClusterRule_NoMatchingUnitDoesNotApply(t *testing.T) {

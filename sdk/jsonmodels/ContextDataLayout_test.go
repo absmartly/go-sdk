@@ -41,9 +41,14 @@ func TestContextDataLayoutIsV130PlusSwitchbackFields(t *testing.T) {
 // The switchback fields use the collector's JSON names and are omitted when
 // unset, so an experiment without them encodes exactly as in v1.3.0.
 func TestExperimentSwitchbackFieldsJSON(t *testing.T) {
-	var raw, _ = json.Marshal(Experiment{Id: 1})
+	var raw, err = json.Marshal(Experiment{Id: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
 	var fields map[string]interface{}
-	_ = json.Unmarshal(raw, &fields)
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatal(err)
+	}
 	for _, name := range []string{"randomizationType", "switchbackClusters", "switchbackClusterValues",
 		"switchbackStartAt", "switchbackPeriodMs", "switchbackCarryoverDurationMs", "switchbackBurnInDurationMs",
 		"switchbackBurnOutDurationMs", "switchbackDesignType", "switchbackEstimand", "holdoutIds"} {
@@ -55,13 +60,18 @@ func TestExperimentSwitchbackFieldsJSON(t *testing.T) {
 	var set = Experiment{Id: 1, RandomizationType: "switchback", SwitchbackStartAt: &start, SwitchbackPeriodMs: &period,
 		SwitchbackClusters: SwitchbackClusters{{UnitType: "store_id", Path: "store"}}, SwitchbackClusterValues: []string{"a"},
 		SwitchbackDesignType: "balanced_block", SwitchbackEstimand: "global"}
-	raw, _ = json.Marshal(set)
+	raw, err = json.Marshal(set)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var again Experiment
 	if err := json.Unmarshal(raw, &again); err != nil || !reflect.DeepEqual(again, set) {
 		t.Fatalf("round trip %s: %+v, %v", raw, again, err)
 	}
 	fields = nil
-	_ = json.Unmarshal(raw, &fields)
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatal(err)
+	}
 	for _, name := range []string{"randomizationType", "switchbackClusters", "switchbackClusterValues",
 		"switchbackStartAt", "switchbackPeriodMs", "switchbackDesignType", "switchbackEstimand"} {
 		if _, found := fields[name]; !found {

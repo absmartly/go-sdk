@@ -1490,7 +1490,7 @@ func (c *Context) GetTreatment(experimentName string) (int, error) {
 // cached is the valid cached ordinary entry GetTreatment found, if any;
 // switchback reports that the experiment was a switchback when it looked.
 func (c *Context) resolveTreatment(experimentName string, cached *cachedAssignment, switchback bool) (int, error) {
-	var at = clockReading{clock: c.Clock_}
+	var at = clockReading{clock: c.live().Clock_}
 	var entry = cached
 	if entry == nil {
 		if switchback {
@@ -3126,7 +3126,7 @@ func (c *Context) GetAssignment(experimentName string) *Assignment {
 }
 
 func (c *Context) getAssignment(experimentName string) *cachedAssignment {
-	var at = clockReading{clock: c.Clock_}
+	var at = clockReading{clock: c.live().Clock_}
 	return c.getAssignmentAt(experimentName, &at)
 }
 
@@ -3783,6 +3783,9 @@ func (c *Context) syncLiteralExperiment(st *contextState, experimentName string)
 	if unchanged {
 		return
 	}
+	if beforeLiteralRebuild != nil {
+		beforeLiteralRebuild()
+	}
 	c.ContextLock_.Lock()
 	defer c.ContextLock_.Unlock()
 	st.indexLock_.Lock()
@@ -3817,7 +3820,8 @@ func (c *Context) syncLiteralExperiment(st *contextState, experimentName string)
 		if isSwitchback(&experiment.Data) {
 			// An edited switchback is still one, so it keeps serving the
 			// schedule. Holdouts never cover a switchback.
-			entry.switchback = newSwitchbackDefinition(experiment.Data.SwitchbackClusters)
+			entry.experiment.Data = snapshotLiteralSwitchback(experiment.Data)
+			entry.switchback = newSwitchbackDefinition(entry.experiment.Data.SwitchbackClusters)
 			next.keyed, next.heldOut = true, true
 		} else if len(next.holdouts) > 0 {
 			entry.holdouts = coveringHoldouts(experiment.Data.HoldoutIds, next.holdouts)
@@ -3833,12 +3837,20 @@ func (c *Context) syncLiteralExperiment(st *contextState, experimentName string)
 		delete(indexed, experimentName)
 	}
 	st.index_.Store(next)
+	if afterLiteralInstall != nil {
+		afterLiteralInstall()
+	}
 }
+
+// Test barriers count actual installations, not index samples after unlock.
+var beforeLiteralRebuild func()
+var afterLiteralInstall func()
 
 // literalEntryMatches is checked under indexLock_, both before and after
 // acquiring the rebuild locks.
 func literalEntryMatches(installed *indexedExperiment, experiment *ExperimentVariables, found bool) bool {
-	return found == (installed != nil) && (!found || sameLiteralEntry(&installed.experiment, experiment) &&
+	return found == (installed != nil) && (!found || (!isSwitchback(&experiment.Data) || installed.switchback != nil) &&
+		sameLiteralEntry(&installed.experiment, experiment) &&
 		sameHoldoutIds(installed.holdoutIds, experiment.Data.HoldoutIds))
 }
 
@@ -3858,9 +3870,30 @@ func sameLiteralEntry(a, b *ExperimentVariables) bool {
 		len(a.Variables) == len(b.Variables) && (len(a.Variables) == 0 || &a.Variables[0] == &b.Variables[0])
 }
 
-// sameLiteralSwitchback reports whether two definitions agree in the
-// switchback fields an assignment reads. Slices compare by identity, as in
-// sameLiteralEntry: an entry copied from Index_ shares them.
+// snapshotLiteralSwitchback owns the mutable switchback identity fields.
+// A literal's public Index_ remains editable; the private definition and its
+// generation must compare against what was installed, not aliased storage.
+func snapshotLiteralSwitchback(data jsonmodels.Experiment) jsonmodels.Experiment {
+	if data.SwitchbackClusters != nil {
+		data.SwitchbackClusters = append(make(jsonmodels.SwitchbackClusters, 0, len(data.SwitchbackClusters)), data.SwitchbackClusters...)
+	}
+	if data.SwitchbackClusterValues != nil {
+		data.SwitchbackClusterValues = append(make([]string, 0, len(data.SwitchbackClusterValues)), data.SwitchbackClusterValues...)
+	}
+	copyPointer := func(p *int64) *int64 {
+		if p == nil {
+			return nil
+		}
+		var v = *p
+		return &v
+	}
+	data.SwitchbackStartAt = copyPointer(data.SwitchbackStartAt)
+	data.SwitchbackPeriodMs = copyPointer(data.SwitchbackPeriodMs)
+	return data
+}
+
+// sameLiteralSwitchback compares the public fields against their install-time
+// snapshot, including in-place edits to slices and schedule pointers.
 func sameLiteralSwitchback(x, y *jsonmodels.Experiment) bool {
 	// Ordinary experiments never consult switchback-only fields. Detect a
 	// transition by type, without comparing unused schedule metadata.
@@ -3870,10 +3903,8 @@ func sameLiteralSwitchback(x, y *jsonmodels.Experiment) bool {
 	return x.RandomizationType == y.RandomizationType && x.SwitchbackDesignType == y.SwitchbackDesignType &&
 		equalInt64Pointers(x.SwitchbackStartAt, y.SwitchbackStartAt) &&
 		equalInt64Pointers(x.SwitchbackPeriodMs, y.SwitchbackPeriodMs) &&
-		len(x.SwitchbackClusters) == len(y.SwitchbackClusters) &&
-		(len(x.SwitchbackClusters) == 0 || &x.SwitchbackClusters[0] == &y.SwitchbackClusters[0]) &&
-		len(x.SwitchbackClusterValues) == len(y.SwitchbackClusterValues) &&
-		(len(x.SwitchbackClusterValues) == 0 || &x.SwitchbackClusterValues[0] == &y.SwitchbackClusterValues[0])
+		reflect.DeepEqual(x.SwitchbackClusters, y.SwitchbackClusters) &&
+		reflect.DeepEqual(x.SwitchbackClusterValues, y.SwitchbackClusterValues)
 }
 
 // sameHoldoutIds compares holdout ids element by element, without reflection
@@ -4153,8 +4184,12 @@ func (c *Context) setData(data jsonmodels.ContextData, buffer *diagnosticBuffer)
 		return nil
 	}
 
+	var switchbackNames = map[string]bool{}
 	for _, experiment := range data.Experiments {
 		var experiemntVariables = ExperimentVariables{}
+		if isSwitchback(&experiment) {
+			switchbackNames[experiment.Name] = true
+		}
 		var experimentCustomFields = map[string]ContextCustomFieldValue{}
 		experiemntVariables.Data = experiment
 		experiemntVariables.Variables = make([]map[string]interface{}, 0)
@@ -4237,6 +4272,25 @@ func (c *Context) setData(data jsonmodels.ContextData, buffer *diagnosticBuffer)
 		index[experiment.Name] = experiemntVariables
 	}
 
+	// For names involving a switchback, only the winning definition supplies
+	// keys and candidate ordering. Ordinary-only duplicates keep v1.3.0's
+	// first-contribution behaviour.
+	for key, candidates := range indexVariables {
+		var kept = candidates[:0]
+		for _, candidate := range candidates {
+			if !switchbackNames[candidate.Data.Name] {
+				kept = append(kept, candidate)
+			}
+		}
+		indexVariables[key] = kept
+	}
+	for name := range switchbackNames {
+		var winner = index[name]
+		for key := range variableKeysOf(winner) {
+			indexVariables[key] = append(indexVariables[key], winner)
+		}
+	}
+
 	// Keep each key's experiments sorted and unique by experiment id, as the
 	// Java and JS SDKs do. GetVariableValue/PeekVariableValue walk this list in
 	// id order (see resolveVariableValue), regardless of the experiment order
@@ -4272,6 +4326,9 @@ func (c *Context) setData(data jsonmodels.ContextData, buffer *diagnosticBuffer)
 		}
 		indexed[name] = &indexedExperiment{experiment: experiment, rules: rules[name], holdouts: coverage[name], variableKeys: keys,
 			switchback: switchbacks[name], holdoutIds: append([]int(nil), experiment.Data.HoldoutIds...)}
+		if switchbacks[name] != nil {
+			indexed[name].experiment.Data = snapshotLiteralSwitchback(experiment.Data)
+		}
 	}
 	if switchbacks != nil {
 		// Under ContextLock_, so the generations follow the index this

@@ -409,20 +409,32 @@ func TestSwitchbackLoad_LiteralRebuildRechecksAfterTheLocks(t *testing.T) {
 	var edited = literal.Index_["exp_sb"]
 	edited.Data.Audience = `{"filter":[{"value":true}]}`
 	literal.Index_["exp_sb"] = edited
-	literal.ContextLock_.Lock()
-	var installed = make(chan *contextIndex, 2)
+	var mismatches = make(chan struct{}, 2)
+	var release = make(chan struct{})
+	var installs int
+	beforeLiteralRebuild = func() { mismatches <- struct{}{}; <-release }
+	afterLiteralInstall = func() { installs++ }
+	defer func() { beforeLiteralRebuild, afterLiteralInstall = nil, nil }()
+	var done = make(chan struct{}, 2)
 	for i := 0; i < 2; i++ {
-		go func() {
-			literal.syncLiteralExperiment(state, "exp_sb")
-			installed <- state.loadIndex()
-		}()
+		go func() { literal.syncLiteralExperiment(state, "exp_sb"); done <- struct{}{} }()
 	}
-	time.Sleep(50 * time.Millisecond)
-	literal.ContextLock_.Unlock()
-	var first, second = <-installed, <-installed
-	if first != second {
-		t.Fatal("both waiting readers installed their own index")
+	for i := 0; i < 2; i++ {
+		select {
+		case <-mismatches:
+		case <-time.After(time.Second):
+			close(release)
+			t.Fatal("worker did not reach mismatch barrier")
+		}
 	}
+	close(release)
+	for i := 0; i < 2; i++ {
+		<-done
+	}
+	if installs != 1 {
+		t.Fatalf("installed %d indexes, want one", installs)
+	}
+
 }
 
 // Reads made while the initial data future is pending do not panic, as in
@@ -784,4 +796,119 @@ func TestSwitchbackLoad_TreatmentLooksUpOnce(t *testing.T) {
 	h.treatment("exp_unit")
 	expectInt(t, 0, lookups)
 	h.expectPending(2)
+}
+
+// A copy made before the root's Clock_ is replaced uses that live clock on
+// every public read, including treatment misses, peeks and exposed reads.
+func TestSwitchbackLoad_CopyUsesTheRootsReplacementClock(t *testing.T) {
+	for _, read := range []string{"treatment", "peek", "assignment", "variable", "peek variable"} {
+		t.Run(read, func(t *testing.T) {
+			var h = sbCreate(t, sbData(sbDefault(2, sbHour)))
+			var copied = *h.ctx
+			h.ctx.Clock_ = &sbClock{now: sbAnchor + sbHour + 5}
+			var got interface{}
+			switch read {
+			case "treatment":
+				got, _ = copied.GetTreatment("exp_sb")
+			case "peek":
+				got, _ = copied.PeekTreatment("exp_sb")
+			case "assignment":
+				got = copied.GetAssignment("exp_sb").Variant
+			case "variable":
+				v, _ := copied.GetVariableValue("sb.arm", -1)
+				got = sbNumber(v)
+			case "peek variable":
+				v, _ := copied.PeekVariableValue("sb.arm", -1)
+				got = sbNumber(v)
+			}
+			expectValue(t, sbExpected2Arms[1], got)
+		})
+	}
+}
+
+// The first literal read installs a private switchback definition even when
+// its public Index_ was already filled before any state existed.
+func TestSwitchbackLoad_FreshLiteralInstallsSwitchback(t *testing.T) {
+	var lit = audienceLiteral(sbDefault(2, sbHour))
+	lit.Units_ = map[string]string{sbUnitType: sbUID}
+	lit.Clock_ = &sbClock{now: sbAnchor + sbHour + 5}
+	_ = lit.SetAttribute(sbClusterPath, sbClusterKey)
+	var got, err = lit.PeekTreatment("exp_sb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectInt(t, sbExpected2Arms[1], got)
+	if lit.state().indexedExperiment("exp_sb").switchback == nil {
+		t.Fatal("no private switchback definition")
+	}
+}
+
+// Installed mutable identity fields must not alias the public literal: an
+// in-place edit changes the generation and invalidates its cached slot.
+func TestSwitchbackLoad_LiteralInPlaceIdentityEdits(t *testing.T) {
+	for name, edit := range map[string]func(*jsonmodels.Experiment){
+		"path":       func(e *jsonmodels.Experiment) { e.SwitchbackClusters[0].Path = "region" },
+		"allow list": func(e *jsonmodels.Experiment) { e.SwitchbackClusterValues[0] = "other" },
+		"start":      func(e *jsonmodels.Experiment) { *e.SwitchbackStartAt -= sbHour },
+		"period":     func(e *jsonmodels.Experiment) { *e.SwitchbackPeriodMs *= 2 },
+	} {
+		for _, setData := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s setData=%v", name, setData), func(t *testing.T) {
+				var sb = sbDefault(2, sbHour)
+				sb.SwitchbackClusterValues = []string{sbClusterKey, "other"}
+				var lit = audienceLiteral(sb)
+				lit.Units_ = map[string]string{sbUnitType: sbUID}
+				lit.Clock_ = &sbClock{now: sbAnchor + 5}
+				if setData {
+					lit.SetData(sbData(sb))
+				}
+				_ = lit.SetAttribute(sbClusterPath, sbClusterKey)
+				_ = lit.SetAttribute("region", "other")
+				lit.PeekTreatment("exp_sb")
+				var before = lit.getAssignment("exp_sb").switchback
+				var public = lit.Index_["exp_sb"]
+				edit(&public.Data)
+				lit.PeekTreatment("exp_sb")
+				var after = lit.getAssignment("exp_sb").switchback
+				if after == nil || before.generation == after.generation {
+					t.Fatal("in-place edit retained old generation")
+				}
+				if name == "path" && after.serving.clusterKey != "other" {
+					t.Fatalf("stale cluster %q", after.serving.clusterKey)
+				}
+				if name == "allow list" && !after.silent {
+					t.Fatal("edited allow-list still eligible")
+				}
+			})
+		}
+	}
+}
+
+func TestSwitchbackLoad_RepeatedNameOrdersWinningVariableDefinition(t *testing.T) {
+	for _, switchback := range []bool{false, true} {
+		t.Run(fmt.Sprint(switchback), func(t *testing.T) {
+			var first = sbExperiment(1, "dup", 2, sbHour)
+			if !switchback {
+				first = sbUnit(first)
+			}
+			var other = sbUnit(sbExperiment(2, "other", 2, sbHour))
+			var last = sbUnit(sbExperiment(3, "dup", 2, sbHour))
+			other.FullOnVariant, last.FullOnVariant = 1, 1
+			for _, e := range []*jsonmodels.Experiment{&first, &other, &last} {
+				for i := range e.Variants {
+					e.Variants[i].Config = fmt.Sprintf(`{"v":%q}`, e.Name)
+				}
+			}
+			var h = sbCreate(t, sbData(first, other, last))
+			var got, err = h.ctx.PeekVariableValue("v", "default")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var want = "dup"
+			if switchback {
+				want = "other"
+			}
+			expectValue(t, want, got)
+		})
+	}
 }
