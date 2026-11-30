@@ -2137,6 +2137,55 @@ func TestSwitchback_ReadClaimingBeforeTheSetUnitEvictionKeepsItsClaim(t *testing
 	}
 }
 
+// A real GetTreatment that claims an overridden no-unit switchback before
+// SetUnit's eviction claims it keeps its claim and publishes once: the read
+// runs on its own goroutine and claims while SetUnit is paused between its
+// retirement swap and its claim, then the eviction loses the CAS, restores
+// the retirement and keeps the slot.
+func TestSwitchback_GetTreatmentClaimingBeforeTheSetUnitEvictionKeepsItsClaim(t *testing.T) {
+	var h = sbCreateAt(t, sbAnchor+5, nil, sbData(sbDefault(2, sbHour)), sbOverride("exp_sb", 1))
+	var entry = h.ctx.getAssignment("exp_sb")
+	var served = make(chan int, 1)
+	var ran bool
+	beforeEvictionClaim = func(evicting *cachedAssignment) {
+		if evicting != entry || ran {
+			return
+		}
+		ran = true
+		// The read finds the cached slot (SetUnit holds ContextLock_ for
+		// writing, so it is handed the entry directly, as getAssignmentAt
+		// would have before SetUnit) and goes through the production claim
+		// and admission path.
+		go func() {
+			var at = clockReading{clock: h.ctx.Clock_}
+			var settled, _ = h.ctx.settleExposureAt("exp_sb", entry, nil, &at)
+			served <- settled.assignment.Variant
+		}()
+		var deadline = time.Now().Add(time.Second)
+		for !entry.assignment.Exposed.Load().(bool) && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	defer func() { beforeEvictionClaim = nil }()
+	if err := h.ctx.SetUnit(sbUnitType, sbUID); err != nil {
+		t.Fatal(err)
+	}
+	if !ran {
+		t.Fatal("eviction hook did not run")
+	}
+	select {
+	case variant := <-served:
+		expectInt(t, 1, variant)
+	case <-time.After(time.Second):
+		t.Fatal("the read did not settle")
+	}
+	if entry.retirement.Load() {
+		t.Fatal("the eviction left a claimed slot retired")
+	}
+	expectInt(t, 1, h.treatment("exp_sb"))
+	h.expectPending(1)
+}
+
 // SetUnit's eviction of an overridden no-unit switchback retires the slot
 // before claiming it: a claim replayed right after reports retired.
 func TestSwitchback_SetUnitEvictionRetiresBeforeTheClaim(t *testing.T) {
