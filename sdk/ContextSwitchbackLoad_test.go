@@ -990,20 +990,15 @@ func TestSwitchbackLoad_ClaimBetweenAbsentRetireAndSealRetries(t *testing.T) {
 	var armed = true
 	var at = clockReading{clock: h.ctx.Clock_}
 	var status = make(chan exposureStatus, 1)
-	var claimed = make(chan struct{})
-	beforeSilentAdmission = func() { close(claimed) }
 	beforeAbsentSwitchbackSeal = func(entry *cachedAssignment) {
 		if armed && entry == held {
 			armed = false
-			go func() { status <- h.ctx.queueExposureAt(held.assignment, held, &at) }()
-			select {
-			case <-claimed:
-			case <-time.After(time.Second):
-				t.Error("claim did not reach admission")
-			}
+			// The read claims and is admitted while SetUnit is paused
+			// between its retirement store and its seal.
+			status <- h.ctx.queueExposureAt(held.assignment, held, &at)
 		}
 	}
-	defer func() { beforeAbsentSwitchbackSeal, beforeSilentAdmission = nil, nil }()
+	defer func() { beforeAbsentSwitchbackSeal = nil }()
 	if err := h.ctx.SetUnit(sbUnitType, sbUID); err != nil {
 		t.Fatal(err)
 	}
@@ -1015,10 +1010,9 @@ func TestSwitchbackLoad_ClaimBetweenAbsentRetireAndSealRetries(t *testing.T) {
 		if got != exposureRetired {
 			t.Fatalf("claim status %v, want retired", got)
 		}
-	case <-time.After(time.Second):
+	default:
 		t.Fatal("admission did not complete")
 	}
-	beforeSilentAdmission = nil
 	expectInt(t, sbExpected2Arms[0], h.treatment("exp_sb"))
 	h.expectPending(1)
 }
@@ -1039,5 +1033,27 @@ func TestSwitchbackLoad_ClaimBeforeAbsentRetirementRetries(t *testing.T) {
 	if armed {
 		t.Fatal("admission hook did not run")
 	}
+	h.expectPending(1)
+}
+
+// A silent admission that completes before SetUnit retires its slot is a
+// valid decision made while the source was absent: it publishes nothing, and
+// SetUnit still drops the slot, so the next read resolves with the unit and
+// exposes the scheduled arm once.
+func TestSwitchbackLoad_SilentAdmissionBeforeRetirementIsValid(t *testing.T) {
+	var h = sbCreateAt(t, sbAnchor+5, map[string]string{}, sbData(sbDefault(2, sbHour)))
+	var held = h.ctx.getAssignment("exp_sb")
+	var at = clockReading{clock: h.ctx.Clock_}
+	if got := h.ctx.queueExposureAt(held.assignment, held, &at); got != exposureQueued {
+		t.Fatalf("status %v, want queued", got)
+	}
+	h.expectPending(0)
+	if err := h.ctx.SetUnit(sbUnitType, sbUID); err != nil {
+		t.Fatal(err)
+	}
+	if !held.retirement.Load() {
+		t.Fatal("SetUnit kept the superseded silent slot")
+	}
+	expectInt(t, sbExpected2Arms[0], h.treatment("exp_sb"))
 	h.expectPending(1)
 }

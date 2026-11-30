@@ -1272,7 +1272,9 @@ func (c *Context) evictAssignmentMissingUnit(st *contextState, slot assignmentSl
 			// Never published, so retiring it loses nothing: a read already
 			// holding it sees the retirement and resolves again with the
 			// unit, instead of serving the superseded non-participant.
-			c.EventLock_.Lock()
+			// Retirement is stored before the seal, so a read that claims
+			// in between (or after) sees it in admit, and one that loses
+			// the claim to the seal sees it in queueExposureAt.
 			entry.retirement.Store(true)
 			if beforeAbsentSwitchbackSeal != nil {
 				beforeAbsentSwitchbackSeal(entry)
@@ -1280,7 +1282,6 @@ func (c *Context) evictAssignmentMissingUnit(st *contextState, slot assignmentSl
 			// A read may already hold this silent slot. Seal an unclaimed
 			// flag so its admission retries with the newly linked unit.
 			assignment.Exposed.CompareAndSwap(false, true)
-			c.EventLock_.Unlock()
 		} else {
 			c.EventLock_.Lock()
 			var retired = entry.retirement.Swap(true)
@@ -1934,11 +1935,12 @@ func (c *Context) admit(assignment *Assignment, entry *cachedAssignment, ruleOve
 			if beforeSilentAdmission != nil {
 				beforeSilentAdmission()
 			}
-			// Linearize a valid silent admission with SetUnit retirement.
-			// Retirement before this lock retries; admission before retirement
-			// completes a valid decision while the source was still absent.
-			c.EventLock_.Lock()
-			defer c.EventLock_.Unlock()
+			// Silent admission publishes nothing, so this atomic load is its
+			// linearization point against SetUnit, which stores retirement
+			// before it seals the claim. Retirement stored first: retry with
+			// the unit. Otherwise: a valid decision made while the source was
+			// still absent. If SetUnit sealed first, the claim above failed
+			// and queueExposureAt saw the retirement stored before the seal.
 			if entry != nil && entry.retirement.Load() {
 				return exposureRetired
 			}
