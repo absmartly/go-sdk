@@ -2188,6 +2188,64 @@ func TestSwitchback_SettlingReadClaimingBeforeTheSetUnitEvictionKeepsItsClaim(t 
 	h.expectPending(1)
 }
 
+// The same race through public GetTreatment: the read resolves its entry
+// before SetUnit takes ContextLock_, then (afterReadResolve) SetUnit starts
+// and the read claims while SetUnit is paused between its retirement swap
+// and its own claim. The read's claim wins and publishes once; the eviction
+// restores the retirement and keeps the slot.
+func TestSwitchback_GetTreatmentClaimingBeforeTheSetUnitEvictionKeepsItsClaim(t *testing.T) {
+	var h = sbCreateAt(t, sbAnchor+5, nil, sbData(sbDefault(2, sbHour)), sbOverride("exp_sb", 1))
+	var entry = h.ctx.getAssignment("exp_sb")
+	var inHook = make(chan struct{})
+	var setUnitDone = make(chan error, 1)
+	var armed = true
+	beforeEvictionClaim = func(evicting *cachedAssignment) {
+		if evicting != entry {
+			return
+		}
+		close(inHook)
+		// Wait, bounded, for the read to take its claim; never block
+		// SetUnit outright, so a read that loses its claim can still
+		// retry once SetUnit releases ContextLock_.
+		var deadline = time.Now().Add(5 * time.Second)
+		for !entry.assignment.Exposed.Load().(bool) && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	afterReadResolve = func() {
+		if !armed {
+			return
+		}
+		armed = false
+		go func() { setUnitDone <- h.ctx.SetUnit(sbUnitType, sbUID) }()
+		select {
+		case <-inHook:
+		case <-time.After(5 * time.Second):
+			t.Error("SetUnit did not reach its eviction claim")
+		}
+	}
+	defer func() { beforeEvictionClaim, afterReadResolve = nil, nil }()
+	var variant, err = h.ctx.GetTreatment("exp_sb")
+	afterReadResolve = nil
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-setUnitDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("SetUnit did not finish")
+	}
+	expectInt(t, 1, variant)
+	if entry.retirement.Load() {
+		t.Fatal("the eviction left a claimed slot retired")
+	}
+	expectInt(t, 1, h.treatment("exp_sb"))
+	h.expectPending(1)
+}
+
 // SetUnit's eviction of an overridden no-unit switchback retires the slot
 // before claiming it: a claim replayed right after reports retired.
 func TestSwitchback_SetUnitEvictionRetiresBeforeTheClaim(t *testing.T) {
