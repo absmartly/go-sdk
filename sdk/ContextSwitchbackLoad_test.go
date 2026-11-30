@@ -994,8 +994,15 @@ func TestSwitchbackLoad_ClaimBetweenAbsentRetireAndSealRetries(t *testing.T) {
 		if armed && entry == held {
 			armed = false
 			// The read claims and is admitted while SetUnit is paused
-			// between its retirement store and its seal.
-			status <- h.ctx.queueExposureAt(held.assignment, held, &at)
+			// between its retirement store and its seal. Bounded: if a lock
+			// returned around either side, this fails rather than hangs.
+			go func() { status <- h.ctx.queueExposureAt(held.assignment, held, &at) }()
+			select {
+			case got := <-status:
+				status <- got
+			case <-time.After(time.Second):
+				t.Error("admission blocked on SetUnit's retirement")
+			}
 		}
 	}
 	defer func() { beforeAbsentSwitchbackSeal = nil }()
@@ -1054,6 +1061,28 @@ func TestSwitchbackLoad_SilentAdmissionBeforeRetirementIsValid(t *testing.T) {
 	if !held.retirement.Load() {
 		t.Fatal("SetUnit kept the superseded silent slot")
 	}
+	if _, kept := h.ctx.AssignmentCache["exp_sb"]; kept {
+		t.Fatal("SetUnit kept the superseded silent slot in AssignmentCache")
+	}
 	expectInt(t, sbExpected2Arms[0], h.treatment("exp_sb"))
 	h.expectPending(1)
+}
+
+// SetUnit marks an unclaimed silent slot exposed, so a caller still holding
+// the pre-unit Assignment cannot queue it.
+func TestSwitchbackLoad_SetUnitSealsAHeldSilentAssignment(t *testing.T) {
+	var h = sbCreateAt(t, sbAnchor+5, map[string]string{}, sbData(sbDefault(2, sbHour)))
+	h.peek("exp_sb")
+	var held = h.ctx.GetAssignment("exp_sb")
+	if held.Exposed.Load().(bool) {
+		t.Fatal("fixture: a peek claimed the silent slot")
+	}
+	if err := h.ctx.SetUnit(sbUnitType, sbUID); err != nil {
+		t.Fatal(err)
+	}
+	if !held.Exposed.Load().(bool) {
+		t.Fatal("SetUnit left the superseded silent Assignment unsealed")
+	}
+	h.ctx.QueueExposure(held)
+	h.expectPending(0)
 }

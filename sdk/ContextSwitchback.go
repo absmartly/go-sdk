@@ -295,15 +295,20 @@ func (c *Context) dropSwitchbackEpoch(st *contextState, experimentName string) {
 }
 
 // afterSwitchbackRetireClaim, when set by a test, runs right after a
-// switchback retirement marks the retired entry exposed.
-var afterSwitchbackRetireClaim func(*cachedAssignment)
+// switchback retirement marks the retired entry exposed;
+// beforeSwitchbackRetireClaim runs between its retirement store and that
+// claim.
+var afterSwitchbackRetireClaim, beforeSwitchbackRetireClaim func(*cachedAssignment)
 
 // claimRetiredSwitchback retires before claiming so a losing read retries;
-// a claim already taken still commits.
+// a claim already taken still commits. Every claim path reads retirement
+// after its own CAS, so storing it first is the whole handshake. The caller
+// holds ContextLock_ for writing.
 func (c *Context) claimRetiredSwitchback(entry *cachedAssignment) {
-	c.EventLock_.Lock()
 	entry.retirement.Store(true)
-	c.EventLock_.Unlock()
+	if beforeSwitchbackRetireClaim != nil {
+		beforeSwitchbackRetireClaim(entry)
+	}
 	entry.assignment.Exposed.CompareAndSwap(false, true)
 	if afterSwitchbackRetireClaim != nil {
 		afterSwitchbackRetireClaim(entry)

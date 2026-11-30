@@ -2005,6 +2005,44 @@ func TestSwitchback_ReplacementAcrossRandomizationRetiresBeforeTheClaim(t *testi
 	}
 }
 
+// A read that wins its claim after an expiry stored the retirement, but
+// before the expiry's own claim, commits its exposure once, as in the Java
+// SDK: a claim already taken always commits. The expiry's claim then loses,
+// so nothing is published twice.
+func TestSwitchback_ClaimBetweenExpiryRetireAndClaimCommitsOnce(t *testing.T) {
+	var h = sbCreate(t, sbData(sbDefault(2, sbHour)))
+	h.at(sbAnchor + 5)
+	var entry = h.ctx.getAssignment("exp_sb")
+	var status = exposureRetired
+	var ran = false
+	beforeSwitchbackRetireClaim = func(expired *cachedAssignment) {
+		if expired == entry && !ran {
+			ran = true
+			if !entry.retirement.Load() {
+				t.Error("the expiry claimed before storing its retirement")
+			}
+			status = h.ctx.queueExposure(entry.assignment, entry)
+		}
+	}
+	defer func() { beforeSwitchbackRetireClaim = nil }()
+	for i := int64(1); i < 20 && !ran; i++ {
+		h.at(sbAnchor + i*sbHour).ctx.GetAssignment("exp_sb")
+	}
+	if !ran || status != exposureQueued {
+		t.Fatalf("hook ran %v, status %v; want the claim committed", ran, status)
+	}
+	var exposures = queuedExposures(h.ctx)
+	var count = 0
+	for _, exposure := range exposures {
+		if exposure.Name == "exp_sb" && exposure.ExposedAt == sbAnchor+5 {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("held slot exposed %d times: %+v", count, exposures)
+	}
+}
+
 // A slot that ages out of the retired window is retired before it is
 // marked exposed: a claim losing to the expiry reports retired.
 func TestSwitchback_ExpiredSlotRetiresBeforeTheClaim(t *testing.T) {
