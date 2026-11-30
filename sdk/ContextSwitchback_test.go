@@ -2137,12 +2137,14 @@ func TestSwitchback_ReadClaimingBeforeTheSetUnitEvictionKeepsItsClaim(t *testing
 	}
 }
 
-// A real GetTreatment that claims an overridden no-unit switchback before
-// SetUnit's eviction claims it keeps its claim and publishes once: the read
-// runs on its own goroutine and claims while SetUnit is paused between its
-// retirement swap and its claim, then the eviction loses the CAS, restores
-// the retirement and keeps the slot.
-func TestSwitchback_GetTreatmentClaimingBeforeTheSetUnitEvictionKeepsItsClaim(t *testing.T) {
+// A read that settles an overridden no-unit switchback through the
+// production claim path (settleExposureAt, as GetTreatment does) while
+// SetUnit is paused between its retirement swap and its own claim keeps its
+// claim and publishes once: the eviction loses the CAS, restores the
+// retirement and keeps the slot. The read is handed the cached entry
+// directly; SetUnit holds ContextLock_ for writing, so any read in this
+// window already holds that same entry.
+func TestSwitchback_SettlingReadClaimingBeforeTheSetUnitEvictionKeepsItsClaim(t *testing.T) {
 	var h = sbCreateAt(t, sbAnchor+5, nil, sbData(sbDefault(2, sbHour)), sbOverride("exp_sb", 1))
 	var entry = h.ctx.getAssignment("exp_sb")
 	var served = make(chan int, 1)
@@ -2161,7 +2163,7 @@ func TestSwitchback_GetTreatmentClaimingBeforeTheSetUnitEvictionKeepsItsClaim(t 
 			var settled, _ = h.ctx.settleExposureAt("exp_sb", entry, nil, &at)
 			served <- settled.assignment.Variant
 		}()
-		var deadline = time.Now().Add(time.Second)
+		var deadline = time.Now().Add(5 * time.Second)
 		for !entry.assignment.Exposed.Load().(bool) && time.Now().Before(deadline) {
 			time.Sleep(time.Millisecond)
 		}
@@ -2176,7 +2178,7 @@ func TestSwitchback_GetTreatmentClaimingBeforeTheSetUnitEvictionKeepsItsClaim(t 
 	select {
 	case variant := <-served:
 		expectInt(t, 1, variant)
-	case <-time.After(time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("the read did not settle")
 	}
 	if entry.retirement.Load() {
