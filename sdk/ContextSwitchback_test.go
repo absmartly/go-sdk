@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/absmartly/go-sdk/sdk/future"
 	"github.com/absmartly/go-sdk/sdk/jsonmodels"
@@ -2021,7 +2022,15 @@ func TestSwitchback_ClaimBetweenExpiryRetireAndClaimCommitsOnce(t *testing.T) {
 			if !entry.retirement.Load() {
 				t.Error("the expiry claimed before storing its retirement")
 			}
-			status = h.ctx.queueExposure(entry.assignment, entry)
+			// Bounded: if a lock came back around the expiry, this fails
+			// rather than hangs until the test binary's timeout.
+			var done = make(chan exposureStatus, 1)
+			go func() { done <- h.ctx.queueExposure(entry.assignment, entry) }()
+			select {
+			case status = <-done:
+			case <-time.After(time.Second):
+				t.Error("the read's claim blocked on the expiry")
+			}
 		}
 	}
 	defer func() { beforeSwitchbackRetireClaim = nil }()
@@ -2032,11 +2041,17 @@ func TestSwitchback_ClaimBetweenExpiryRetireAndClaimCommitsOnce(t *testing.T) {
 		t.Fatalf("hook ran %v, status %v; want the claim committed", ran, status)
 	}
 	var exposures = queuedExposures(h.ctx)
-	var count = 0
+	var count, held = 0, 0
 	for _, exposure := range exposures {
-		if exposure.Name == "exp_sb" && exposure.ExposedAt == sbAnchor+5 {
+		if exposure.Name == "exp_sb" {
 			count++
+			if exposure.ExposedAt == sbAnchor+5 {
+				held++
+			}
 		}
+	}
+	if held != 1 {
+		t.Fatalf("held slot exposed %d times: %+v", held, exposures)
 	}
 	if count != 1 {
 		t.Fatalf("held slot exposed %d times: %+v", count, exposures)

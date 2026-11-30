@@ -1264,9 +1264,9 @@ func (c *Context) evictAssignmentMissingUnit(st *contextState, slot assignmentSl
 		// resolved again now that one may be. One that is not overridden
 		// never published anything, so it is dropped even if exposed. An
 		// overridden one is evicted like any entry missing its unit:
-		// retired before it is claimed, under EventLock_, so a read that
-		// resolved it and loses the claim resolves again and exposes the
-		// replacement; an exposed one is kept.
+		// retired before it is claimed, so a read that resolved it and
+		// loses the claim resolves again and exposes the replacement; an
+		// exposed one is kept.
 		var evict = !assignment.Overridden
 		if evict {
 			// Never published, so retiring it loses nothing: a read already
@@ -1283,7 +1283,8 @@ func (c *Context) evictAssignmentMissingUnit(st *contextState, slot assignmentSl
 			// flag so its admission retries with the newly linked unit.
 			assignment.Exposed.CompareAndSwap(false, true)
 		} else {
-			c.EventLock_.Lock()
+			// Retired before the claim, as above. A read that took the claim
+			// first keeps it: the retirement is restored, and the slot stays.
 			var retired = entry.retirement.Swap(true)
 			if beforeEvictionClaim != nil {
 				beforeEvictionClaim(entry)
@@ -1295,7 +1296,6 @@ func (c *Context) evictAssignmentMissingUnit(st *contextState, slot assignmentSl
 			if !evict {
 				entry.retirement.Store(retired)
 			}
-			c.EventLock_.Unlock()
 		}
 		if evict {
 			c.retireSwitchbackSlot(st, assignment.Name, slot)

@@ -301,9 +301,9 @@ func (c *Context) dropSwitchbackEpoch(st *contextState, experimentName string) {
 var afterSwitchbackRetireClaim, beforeSwitchbackRetireClaim func(*cachedAssignment)
 
 // claimRetiredSwitchback retires before claiming so a losing read retries;
-// a claim already taken still commits. Every claim path reads retirement
-// after its own CAS, so storing it first is the whole handshake. The caller
-// holds ContextLock_ for writing.
+// a claim already taken still commits. A claim path reads retirement either
+// after its own CAS or under ContextLock_ (which the caller holds for
+// writing), so storing it before the CAS is the whole handshake.
 func (c *Context) claimRetiredSwitchback(entry *cachedAssignment) {
 	entry.retirement.Store(true)
 	if beforeSwitchbackRetireClaim != nil {
