@@ -2199,6 +2199,7 @@ func TestSwitchback_GetTreatmentClaimingBeforeTheSetUnitEvictionKeepsItsClaim(t 
 	var inHook = make(chan struct{})
 	var setUnitDone = make(chan error, 1)
 	var armed = true
+	var readNeverClaimed bool
 	beforeEvictionClaim = func(evicting *cachedAssignment) {
 		if evicting != entry {
 			return
@@ -2211,6 +2212,7 @@ func TestSwitchback_GetTreatmentClaimingBeforeTheSetUnitEvictionKeepsItsClaim(t 
 		for !entry.assignment.Exposed.Load().(bool) && time.Now().Before(deadline) {
 			time.Sleep(time.Millisecond)
 		}
+		readNeverClaimed = !entry.assignment.Exposed.Load().(bool)
 	}
 	afterReadResolve = func() {
 		if !armed {
@@ -2235,8 +2237,11 @@ func TestSwitchback_GetTreatmentClaimingBeforeTheSetUnitEvictionKeepsItsClaim(t 
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("SetUnit did not finish")
+	}
+	if readNeverClaimed {
+		t.Fatal("GetTreatment never claimed while SetUnit was paused before its eviction claim")
 	}
 	expectInt(t, 1, variant)
 	if entry.retirement.Load() {
