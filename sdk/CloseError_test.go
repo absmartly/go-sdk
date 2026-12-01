@@ -347,3 +347,77 @@ func TestCloseReturnsItsOwnImmediateFailureOverLaterInFlightFailure(t *testing.T
 	assertAny(false, ctx.IsClosed(), t)
 	assertAny(int32(2), ctx.GetPendingCount(), t)
 }
+
+// failFirstThenPublisher holds its first call. On its second call it fails
+// the first and then succeeds, so the failed batch is put back after the
+// close has emptied the queue and its own publish has settled.
+type failFirstThenPublisher struct {
+	heldPublisher
+	err error
+}
+
+func (p *failFirstThenPublisher) Publish(context Context, event jsonmodels.PublishEvent) *future.Future {
+	var result = p.heldPublisher.Publish(context, event)
+	p.mu.Lock()
+	var call = len(p.events) - 1
+	var settles = p.settles
+	p.mu.Unlock()
+	if call == 1 {
+		settles[0](nil, p.err)
+		settles[1](nil, nil)
+	}
+	return result
+}
+
+// A close whose own publish succeeds, while an earlier publish fails and puts
+// its events back before the close sees it in flight, returns that earlier
+// publish's error, not the generic one.
+func TestCloseReturnsErrorOfBatchPutBackAfterItsOwnPublish(t *testing.T) {
+	var earlier = errors.New("earlier publish failed")
+	var publisher = &failFirstThenPublisher{err: earlier}
+	var ctx = createHeldPublisherContext(t, &publisher.heldPublisher, nil)
+	ctx.EventHandler_ = publisher
+
+	assertAny(nil, ctx.Track("goal1", nil), t)
+	_, err := ctx.PublishAsync()
+	assertAny(nil, err, t)
+	assertAny(nil, ctx.Track("goal2", nil), t)
+
+	closing, err := ctx.CloseAsync()
+	assertAny(nil, err, t)
+	assertAny(2, publisher.calls(), t)
+	if got := getWithTimeout(t, closing); !errors.Is(got, earlier) {
+		t.Fatalf("CloseAsync future settled with %v, want %v", got, earlier)
+	}
+	assertAny(false, ctx.IsClosed(), t)
+	assertAny(int32(1), ctx.GetPendingCount(), t)
+}
+
+// With the close's own publish succeeding, the first of the failures it waits
+// for is returned, not the last batch put back.
+func TestCloseWithSuccessfulOwnPublishReturnsFirstObservedFailure(t *testing.T) {
+	var first = errors.New("first publish failed")
+	var second = errors.New("second publish failed")
+	var publisher = &heldPublisher{}
+	var ctx = createHeldPublisherContext(t, publisher, nil)
+
+	assertAny(nil, ctx.Track("goal1", nil), t)
+	_, err := ctx.PublishAsync()
+	assertAny(nil, err, t)
+	assertAny(nil, ctx.Track("goal2", nil), t)
+	_, err = ctx.PublishAsync()
+	assertAny(nil, err, t)
+	assertAny(nil, ctx.Track("goal3", nil), t)
+
+	closing, err := ctx.CloseAsync()
+	assertAny(nil, err, t)
+	assertAny(3, publisher.calls(), t)
+	publisher.settle(t, 2, nil)
+	publisher.settle(t, 0, first)
+	publisher.settle(t, 1, second)
+	if got := getWithTimeout(t, closing); !errors.Is(got, first) {
+		t.Fatalf("CloseAsync future settled with %v, want %v", got, first)
+	}
+	assertAny(false, ctx.IsClosed(), t)
+	assertAny(int32(2), ctx.GetPendingCount(), t)
+}
