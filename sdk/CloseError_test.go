@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/absmartly/go-sdk/sdk/future"
+	"github.com/absmartly/go-sdk/sdk/internal"
 	"github.com/absmartly/go-sdk/sdk/jsonmodels"
 )
 
@@ -61,7 +62,6 @@ func TestCloseWithErrorReturnsFailedFinalPublishAndRetries(t *testing.T) {
 	if !errors.Is(err, publishFailed) {
 		t.Fatalf("CloseWithError returned %v, want %v", err, publishFailed)
 	}
-	// The Error event is logged before CloseWithError returns.
 	var errs = closeErrorEvents(logger)
 	if len(errs) != 1 || errs[0] != publishFailed {
 		t.Fatalf("Error events %v, want [%v]", errs, publishFailed)
@@ -80,7 +80,6 @@ func TestCloseWithErrorReturnsFailedFinalPublishAndRetries(t *testing.T) {
 	assertAny(goalNames(publisher.event(t, 0).Goals), goalNames(publisher.event(t, 1).Goals), t)
 	assertAny([]string{"goal1"}, goalNames(publisher.event(t, 1).Goals), t)
 
-	// A closed context closes again without error and publishes nothing.
 	assertAny(nil, ctx.CloseWithError(), t)
 	assertAny(2, publisher.calls(), t)
 }
@@ -127,7 +126,6 @@ func TestCloseAsyncSettlesWithFailedFinalPublish(t *testing.T) {
 	assertAny(false, ctx.IsClosed(), t)
 	assertAny(int32(1), ctx.GetPendingCount(), t)
 
-	// The retry goes through Publish, which sends the kept events.
 	var settled = settleWhenCalled(t, publisher, 1, nil)
 	assertAny(nil, ctx.Publish(), t)
 	<-settled
@@ -149,7 +147,6 @@ func TestCloseWithErrorSucceedsWithNothingQueued(t *testing.T) {
 	assertAny(1, closeEvents(logger), t)
 }
 
-// A logger that closes the context receives the failure too.
 type closeWithErrorLogger struct {
 	ctx  *Context
 	err  chan error
@@ -234,8 +231,6 @@ func TestCloseWithErrorReturnsErrorOfPublisherThatFailsImmediately(t *testing.T)
 	assertAny(int32(1), ctx.GetPendingCount(), t)
 }
 
-// The close returns the error of its own publish, not of an earlier one whose
-// events it sent again.
 func TestCloseWithErrorReturnsLatestImmediateFailure(t *testing.T) {
 	var first = errors.New("first publish failed")
 	var second = errors.New("second publish failed")
@@ -262,9 +257,6 @@ func TestCloseWithErrorReturnsLatestImmediateFailure(t *testing.T) {
 	assertAny(int32(3), atomic.LoadInt32(&publisher.calls), t)
 }
 
-// A close that waits for two publishes in flight returns the first failure
-// it observes, as before this release, not the error of the last batch put
-// back in the queue.
 func TestCloseReturnsFirstObservedFailureOfPublishesInFlight(t *testing.T) {
 	var first = errors.New("first publish failed")
 	var second = errors.New("second publish failed")
@@ -315,8 +307,6 @@ func (p *scriptedPublisher) Publish(context Context, event jsonmodels.PublishEve
 	return result
 }
 
-// A close whose own final publish fails immediately returns that error, even
-// when an earlier publish still in flight fails afterwards.
 func TestCloseReturnsItsOwnImmediateFailureOverLaterInFlightFailure(t *testing.T) {
 	var earlier = errors.New("earlier publish failed")
 	var own = errors.New("close publish failed")
@@ -369,9 +359,6 @@ func (p *failFirstThenPublisher) Publish(context Context, event jsonmodels.Publi
 	return result
 }
 
-// A close whose own publish succeeds, while an earlier publish fails and puts
-// its events back before the close sees it in flight, returns that earlier
-// publish's error, not the generic one.
 func TestCloseReturnsErrorOfBatchPutBackAfterItsOwnPublish(t *testing.T) {
 	var earlier = errors.New("earlier publish failed")
 	var publisher = &failFirstThenPublisher{err: earlier}
@@ -393,8 +380,6 @@ func TestCloseReturnsErrorOfBatchPutBackAfterItsOwnPublish(t *testing.T) {
 	assertAny(int32(1), ctx.GetPendingCount(), t)
 }
 
-// With the close's own publish succeeding, the first of the failures it waits
-// for is returned, not the last batch put back.
 func TestCloseWithSuccessfulOwnPublishReturnsFirstObservedFailure(t *testing.T) {
 	var first = errors.New("first publish failed")
 	var second = errors.New("second publish failed")
@@ -420,4 +405,36 @@ func TestCloseWithSuccessfulOwnPublishReturnsFirstObservedFailure(t *testing.T) 
 	}
 	assertAny(false, ctx.IsClosed(), t)
 	assertAny(int32(2), ctx.GetPendingCount(), t)
+}
+
+// A failed publish of a context whose Clock_ was replaced requeues its batch
+// without taking ContextLock_, which a snapshot holds while it waits for
+// EventLock_.
+func TestFailedPublishWithReplacedClockRequeuesWithoutContextLock(t *testing.T) {
+	var publisher = &heldPublisher{}
+	var ctx = createHeldPublisherContext(t, publisher, nil)
+	ctx.Clock_ = internal.FixedClock{Millis_: 1620000000000}
+	assertAny(nil, ctx.Track("goal1", nil), t)
+	closing, err := ctx.CloseAsync()
+	assertAny(nil, err, t)
+
+	var publishFailed = errors.New("Publish failed")
+	var requeued = make(chan struct{})
+	ctx.ContextLock_.RLock()
+	go func() {
+		publisher.settle(t, 0, publishFailed)
+		close(requeued)
+	}()
+	select {
+	case <-requeued:
+		ctx.ContextLock_.RUnlock()
+	case <-time.After(2 * time.Second):
+		ctx.ContextLock_.RUnlock()
+		t.Fatal("failed publish waited for ContextLock_ to requeue its batch")
+	}
+	if got := getWithTimeout(t, closing); !errors.Is(got, publishFailed) {
+		t.Fatalf("CloseAsync future settled with %v, want %v", got, publishFailed)
+	}
+	assertAny(int32(1), ctx.GetPendingCount(), t)
+	assertAny(false, ctx.IsClosed(), t)
 }

@@ -4683,7 +4683,7 @@ func (c *Context) flush() (*future.Future, *gateOperation, *future.Future) {
 						// caller's future unsettled.
 						runLogger(st, op, done, nil, func() { c.logEvent(Publish, event) })
 					} else {
-						c.requeueEvents(exposures, achievements, eventCount, err)
+						c.requeueEvents(st, exposures, achievements, eventCount, err)
 						runLogger(st, op, done, err, func() { c.logEvent(Error, err) })
 					}
 					st.removeInflight(settled)
@@ -4863,10 +4863,12 @@ func (c *Context) callDataProvider() (loaded *future.Future) {
 // it calls the publisher, so events recorded while the publish was in flight
 // are already queued. The failed batch goes in front of them to keep the
 // queue in the order the events happened.
-func (c *Context) requeueEvents(exposures []jsonmodels.Exposure, achievements []jsonmodels.GoalAchievement, count int32, cause error) {
+func (c *Context) requeueEvents(st *contextState, exposures []jsonmodels.Exposure, achievements []jsonmodels.GoalAchievement, count int32, cause error) {
 	c.EventLock_.Lock()
 	defer c.EventLock_.Unlock()
-	c.state().requeueErr_ = cause
+	// st is the state flush resolved: resolving it here could take
+	// ContextLock_, which a snapshot holds while it waits for EventLock_.
+	st.requeueErr_ = cause
 
 	// Build new slices. The publisher can still hold the event that references
 	// the failed batch, so the batch slices must not be changed.

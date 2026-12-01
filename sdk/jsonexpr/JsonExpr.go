@@ -24,8 +24,7 @@ var Operators = map[string]eval.Operator{
 	"in": operators.BinaryOperator{
 		BinaryOp: operators.InOperator{},
 	},
-	// contains is an alias of in: the same haystack-first operator, so
-	// audiences may use either name.
+	// contains is an alias of in, haystack first.
 	"contains": operators.BinaryOperator{
 		BinaryOp: operators.InOperator{},
 	},

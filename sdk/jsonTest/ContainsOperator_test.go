@@ -9,8 +9,7 @@ import (
 	"github.com/absmartly/go-sdk/sdk/jsonexpr/eval"
 )
 
-// inCase is one `in` evaluation: haystack first, then needle. want is the
-// result of `in` (true, false or nil).
+// inCase is one `in` evaluation, with want the result of `in`.
 type inCase struct {
 	name     string
 	haystack interface{}
@@ -61,7 +60,6 @@ func evaluateBinary(op string, haystack interface{}, needle interface{}) interfa
 	return evaluator.Evaluate(reflect.ValueOf(expr))
 }
 
-// contains is an alias of in: every in case gives the same result.
 func TestContainsIsAnAliasOfIn(t *testing.T) {
 	for _, c := range inCases {
 		var in = evaluateBinary("in", c.haystack, c.needle)
@@ -90,5 +88,24 @@ func TestContainsInBooleanExpressions(t *testing.T) {
 		assert(false, jsonexpr.EvaluateBooleanExpr(langEn, kate), t)
 		assert(false, jsonexpr.EvaluateBooleanExpr(langEn, maria), t)
 		assert(false, jsonexpr.EvaluateBooleanExpr(langEn, map[string]interface{}{}), t)
+	}
+}
+
+// A map whose keys are not strings never holds the needle as a key.
+func TestMembershipOnIncompatibleMapKeys(t *testing.T) {
+	for _, op := range []string{"in", "contains"} {
+		assert(false, evaluateBinary(op, map[int]string{1: "beta"}, "beta"), t)
+		assert(false, evaluateBinary(op, map[int]string{1: "beta"}, 1), t)
+		assert(true, evaluateBinary(op, map[string]int{"1": 2}, 1), t)
+	}
+}
+
+type tagKey string
+
+// A map keyed by a named string type looks the needle up as that type.
+func TestMembershipOnNamedStringMapKeys(t *testing.T) {
+	for _, op := range []string{"in", "contains"} {
+		assert(true, evaluateBinary(op, map[tagKey]int{"beta": 1}, "beta"), t)
+		assert(false, evaluateBinary(op, map[tagKey]int{"beta": 1}, "alpha"), t)
 	}
 }
