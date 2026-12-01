@@ -2,8 +2,12 @@ package sdk
 
 import (
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/absmartly/go-sdk/sdk/future"
+	"github.com/absmartly/go-sdk/sdk/jsonmodels"
 )
 
 // settleWhenCalled settles the publisher's call i with err once it is made.
@@ -183,6 +187,49 @@ func TestCloseWithErrorFromLoggerReturnsFailure(t *testing.T) {
 		t.Fatal("CloseWithError from a logger hung")
 	}
 	<-settled
+	assertAny(false, ctx.IsClosed(), t)
+	assertAny(int32(1), ctx.GetPendingCount(), t)
+}
+
+// failedPublisher returns a future that has already failed, so the publish
+// settles inside the close's own flush.
+type failedPublisher struct {
+	err   error
+	calls int32
+}
+
+func (p *failedPublisher) Publish(context Context, event jsonmodels.PublishEvent) *future.Future {
+	atomic.AddInt32(&p.calls, 1)
+	var result, done = future.New()
+	done(nil, p.err)
+	return result
+}
+
+func TestCloseWithErrorReturnsErrorOfPublisherThatFailsImmediately(t *testing.T) {
+	var publishFailed = errors.New("Publish failed")
+	var publisher = &failedPublisher{err: publishFailed}
+	setUp()
+	var config = CreateDefaultContextConfig()
+	config.Units_ = units
+	config.PublishDelay_ = -1
+	config.RefreshInterval_ = 0
+	var ctx = createTrackedContext(clock, config, dataFutureReady, dataProvider, publisher, nil, variableParser, audienceMatcher)
+	assertAny(nil, ctx.Track("goal1", nil), t)
+
+	if err := ctx.CloseWithError(); !errors.Is(err, publishFailed) {
+		t.Fatalf("CloseWithError returned %v, want %v", err, publishFailed)
+	}
+	closing, err := ctx.CloseAsync()
+	assertAny(nil, err, t)
+	if got := getWithTimeout(t, closing); !errors.Is(got, publishFailed) {
+		t.Fatalf("CloseAsync future settled with %v, want %v", got, publishFailed)
+	}
+	finalized, err := ctx.FinalizeAsync()
+	assertAny(nil, err, t)
+	if got := getWithTimeout(t, finalized); !errors.Is(got, publishFailed) {
+		t.Fatalf("FinalizeAsync future settled with %v, want %v", got, publishFailed)
+	}
+	assertAny(int32(3), atomic.LoadInt32(&publisher.calls), t)
 	assertAny(false, ctx.IsClosed(), t)
 	assertAny(int32(1), ctx.GetPendingCount(), t)
 }

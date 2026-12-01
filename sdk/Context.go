@@ -96,6 +96,10 @@ type contextState struct {
 	refresh_   *refreshOperation
 	// inflight_ holds the publishes that have been sent and not yet settled. Guarded by stateLock_.
 	inflight_ []*future.Future
+	// requeueErr_ is the error of the last publish whose events were put back
+	// in the queue, so a close that finds them can return it. Guarded by
+	// EventLock_.
+	requeueErr_ error
 
 	attrsSeq_ int32
 
@@ -2807,7 +2811,12 @@ func (c *Context) closeAttempt() (*future.Future, *future.Future) {
 		var err = failure
 		failureLock.Unlock()
 		if err == nil && c.PendingCount_.Load().(int32) > 0 {
-			err = errors.New("close left unsent events: an earlier publish failed")
+			// A publisher that returns a future that has already failed settles
+			// before the snapshot above, so its error is only known here.
+			err = st.requeueErr_
+			if err == nil {
+				err = errors.New("close left unsent events: an earlier publish failed")
+			}
 		}
 		if err == nil {
 			c.Closed_.Store(true)
@@ -4665,7 +4674,7 @@ func (c *Context) flush() (*future.Future, *gateOperation) {
 						// caller's future unsettled.
 						runLogger(st, op, done, nil, func() { c.logEvent(Publish, event) })
 					} else {
-						c.requeueEvents(exposures, achievements, eventCount)
+						c.requeueEvents(exposures, achievements, eventCount, err)
 						runLogger(st, op, done, err, func() { c.logEvent(Error, err) })
 					}
 					st.removeInflight(settled)
@@ -4845,9 +4854,10 @@ func (c *Context) callDataProvider() (loaded *future.Future) {
 // it calls the publisher, so events recorded while the publish was in flight
 // are already queued. The failed batch goes in front of them to keep the
 // queue in the order the events happened.
-func (c *Context) requeueEvents(exposures []jsonmodels.Exposure, achievements []jsonmodels.GoalAchievement, count int32) {
+func (c *Context) requeueEvents(exposures []jsonmodels.Exposure, achievements []jsonmodels.GoalAchievement, count int32, cause error) {
 	c.EventLock_.Lock()
 	defer c.EventLock_.Unlock()
+	c.state().requeueErr_ = cause
 
 	// Build new slices. The publisher can still hold the event that references
 	// the failed batch, so the batch slices must not be changed.
