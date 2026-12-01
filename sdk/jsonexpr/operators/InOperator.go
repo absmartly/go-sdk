@@ -29,10 +29,10 @@ func (v InOperator) Binary(evaluator eval.Evaluator, haystack interface{}, needl
 		var needleString, error = evaluator.StringConvert(reflect.ValueOf(needle))
 		return error == nil && strings.Contains(tp.String(), needleString)
 	} else if tp.Kind() == reflect.Map {
-		// Only a map with string or interface keys can hold the needle as a
+		// Only a map whose keys can hold a string can hold the needle as a
 		// key; MapIndex panics on a key of another type.
 		var keyType = tp.Type().Key()
-		if keyType.Kind() != reflect.String && keyType.Kind() != reflect.Interface {
+		if keyType.Kind() != reflect.String && !reflect.TypeOf("").AssignableTo(keyType) {
 			return false
 		}
 		var needleString, error = evaluator.StringConvert(reflect.ValueOf(needle))

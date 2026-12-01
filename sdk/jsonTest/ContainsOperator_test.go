@@ -2,6 +2,7 @@ package jsonTest
 
 import (
 	"encoding/json"
+	"errors"
 	"reflect"
 	"testing"
 
@@ -116,5 +117,15 @@ func TestMembershipOnInterfaceMapKeys(t *testing.T) {
 		assert(true, evaluateBinary(op, map[interface{}]interface{}{"beta": 1}, "beta"), t)
 		assert(false, evaluateBinary(op, map[interface{}]interface{}{"beta": 1}, "alpha"), t)
 		assert(false, evaluateBinary(op, map[interface{}]interface{}{1: "beta"}, "beta"), t)
+	}
+}
+
+// A needle with no string form is never a key, and a map keyed by an
+// interface a string does not implement never holds one.
+func TestMembershipOnMapsWithUnusableNeedlesOrKeys(t *testing.T) {
+	for _, op := range []string{"in", "contains"} {
+		assert(false, evaluateBinary(op, map[string]int{"beta": 1}, []interface{}{"beta"}), t)
+		assert(false, evaluateBinary(op, map[interface{}]interface{}{"beta": 1}, map[string]interface{}{}), t)
+		assert(false, evaluateBinary(op, map[error]int{errors.New("beta"): 1}, "beta"), t)
 	}
 }
