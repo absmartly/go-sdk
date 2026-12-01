@@ -230,6 +230,24 @@ func TestAudienceWithAllOperators(t *testing.T) {
 			expected: false,
 		},
 		{
+			name:     "contains operator - substring in string",
+			filter:   `{"filter":[{"contains":[{"var":{"path":"language"}},{"value":"en"}]}]}`,
+			attrs:    map[string]interface{}{"language": "en-US"},
+			expected: true,
+		},
+		{
+			name:     "contains operator - substring not in string",
+			filter:   `{"filter":[{"contains":[{"var":{"path":"language"}},{"value":"fr"}]}]}`,
+			attrs:    map[string]interface{}{"language": "en-US"},
+			expected: false,
+		},
+		{
+			name:     "contains operator - element in list",
+			filter:   `{"filter":[{"contains":[{"var":{"path":"tags"}},{"value":"beta"}]}]}`,
+			attrs:    map[string]interface{}{"tags": []interface{}{"alpha", "beta"}},
+			expected: true,
+		},
+		{
 			name:     "not operator - negates true",
 			filter:   `{"filter":[{"not":[{"var":{"path":"disabled"}}]}]}`,
 			attrs:    map[string]interface{}{"disabled": true},

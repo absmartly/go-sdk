@@ -6,6 +6,7 @@ Changes since v1.4.0.
 
 ### Added
 - `Context.CloseWithError() error`: `Close` that returns the error of a failed final publish (nil once the context is closed, including when it was already closed). `Close()` keeps its v1.1.1 signature and behaviour.
+- `contains` operator, an alias of `in`, so the app can start sending `contains`. It is the same operator under a second name (haystack first, then needle: list membership by the evaluator's comparison, substring of a string haystack, key of a map haystack, and the same null results); `in` is unchanged. Who is affected: audiences or assignment rules written with `contains`, which earlier versions do not know and evaluate as `null` (no match).
 
 ### Changed
 - `X-Agent` is `absmartly-go-sdk/1.4.1`. Who is affected: dashboards or filters matching the v1.4.0 agent string exactly.

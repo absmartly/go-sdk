@@ -504,6 +504,15 @@ same name always takes precedence, including one set after the context is
 created. These values are not added to the publish payload; the collector
 attaches them to every exposure server-side.
 
+Audience filters and assignment-rule conditions can use `contains` (v1.4.1 and
+later) wherever they use `in`: it is an alias of `in`, with the haystack first
+and the needle second (an element of a list, a substring of a string, or a key
+of a map):
+
+```json
+{"filter": [{"contains": [{"var": "tags"}, {"value": "beta"}]}]}
+```
+
 Audience filters and assignment-rule conditions can compare semantic versions
 with `semver_eq`, `semver_gt`, `semver_gte`, `semver_lt` and `semver_lte`. A
 leading `v` and build metadata are ignored, missing parts count as `0`, and a
