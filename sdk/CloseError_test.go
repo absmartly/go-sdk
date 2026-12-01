@@ -233,3 +233,31 @@ func TestCloseWithErrorReturnsErrorOfPublisherThatFailsImmediately(t *testing.T)
 	assertAny(false, ctx.IsClosed(), t)
 	assertAny(int32(1), ctx.GetPendingCount(), t)
 }
+
+// The close returns the error of its own publish, not of an earlier one whose
+// events it sent again.
+func TestCloseWithErrorReturnsLatestImmediateFailure(t *testing.T) {
+	var first = errors.New("first publish failed")
+	var second = errors.New("second publish failed")
+	var publisher = &failedPublisher{err: first}
+	setUp()
+	var config = CreateDefaultContextConfig()
+	config.Units_ = units
+	config.PublishDelay_ = -1
+	config.RefreshInterval_ = 0
+	var ctx = createTrackedContext(clock, config, dataFutureReady, dataProvider, publisher, nil, variableParser, audienceMatcher)
+	assertAny(nil, ctx.Track("goal1", nil), t)
+
+	if err := ctx.Publish(); !errors.Is(err, first) {
+		t.Fatalf("Publish returned %v, want %v", err, first)
+	}
+	publisher.err = second
+	if err := ctx.CloseWithError(); !errors.Is(err, second) {
+		t.Fatalf("CloseWithError returned %v, want %v", err, second)
+	}
+	publisher.err = nil
+	assertAny(nil, ctx.CloseWithError(), t)
+	assertAny(true, ctx.IsClosed(), t)
+	assertAny(int32(0), ctx.GetPendingCount(), t)
+	assertAny(int32(3), atomic.LoadInt32(&publisher.calls), t)
+}
