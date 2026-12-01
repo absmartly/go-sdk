@@ -10,12 +10,12 @@ Changes since v1.4.0.
 
 ### Changed
 - `X-Agent` is `absmartly-go-sdk/1.4.1`. Who is affected: dashboards or filters matching the v1.4.0 agent string exactly.
+- A close whose publisher returned a future that had already failed settled the `CloseAsync` and `FinalizeAsync` futures with the generic `close left unsent events: an earlier publish failed`, which does not wrap the publisher's error. They, and `CloseWithError`, now return the publisher's error. Who is affected: custom `ContextEventHandler`s that fail synchronously and callers that match the close error with `errors.Is` or by text; the default HTTP publisher fails asynchronously and already gave its own error.
 
 ### Fixed
 - A failed final publish during `Close()` could not be seen by the caller: `Close()` returns nothing, and `CloseAsync()`'s own error is always nil, so lost events went unnoticed unless an event logger watched for `Error`. Use `CloseWithError()`, or the future from `CloseAsync()` or `FinalizeAsync()`, which settles with the publisher's error. As before, a failed close logs the error as an `Error` event (before `Close` and `CloseWithError` return), logs no `Close` event, keeps the events queued and leaves the context open, so a later `Close`, `CloseWithError` or `Publish` sends them again, as in the JS and Java SDKs. Who is affected: callers that close contexts with `Close()` (for example `defer ctx.Close()`) and need to know whether their last events reached the collector; switch to `if err := ctx.CloseWithError(); err != nil { ... }` and retry or report. Callers that keep using `Close()` see no change.
-- A close whose publisher returned a future that had already failed settled the `CloseAsync` and `FinalizeAsync` futures with the generic `close left unsent events: an earlier publish failed`, which does not wrap the publisher's error. They, and `CloseWithError`, now return the publisher's error. Who is affected: custom `ContextEventHandler`s that fail synchronously and callers that match the close error with `errors.Is` or by text; the default HTTP publisher fails asynchronously and already gave its own error.
 
-## v1.4.0 (unreleased)
+## v1.4.0 (2026-11-30)
 
 Changes since v1.3.0.
 

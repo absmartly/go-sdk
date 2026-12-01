@@ -261,3 +261,34 @@ func TestCloseWithErrorReturnsLatestImmediateFailure(t *testing.T) {
 	assertAny(int32(0), ctx.GetPendingCount(), t)
 	assertAny(int32(3), atomic.LoadInt32(&publisher.calls), t)
 }
+
+// A close that waits for two publishes in flight returns the first failure
+// it observes, as before this release, not the error of the last batch put
+// back in the queue.
+func TestCloseReturnsFirstObservedFailureOfPublishesInFlight(t *testing.T) {
+	var first = errors.New("first publish failed")
+	var second = errors.New("second publish failed")
+	var publisher = &heldPublisher{}
+	var ctx = createHeldPublisherContext(t, publisher, nil)
+
+	assertAny(nil, ctx.Track("goal1", nil), t)
+	_, err := ctx.PublishAsync()
+	assertAny(nil, err, t)
+	assertAny(nil, ctx.Track("goal2", nil), t)
+	_, err = ctx.PublishAsync()
+	assertAny(nil, err, t)
+
+	closing, err := ctx.CloseAsync()
+	assertAny(nil, err, t)
+	assertAny(2, publisher.calls(), t)
+	publisher.settle(t, 0, first)
+	if closing.Ready() {
+		t.Fatal("close settled before every publish in flight")
+	}
+	publisher.settle(t, 1, second)
+	if got := getWithTimeout(t, closing); !errors.Is(got, first) {
+		t.Fatalf("CloseAsync future settled with %v, want %v", got, first)
+	}
+	assertAny(false, ctx.IsClosed(), t)
+	assertAny(int32(2), ctx.GetPendingCount(), t)
+}
