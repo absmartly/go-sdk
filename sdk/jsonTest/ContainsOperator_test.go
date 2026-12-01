@@ -109,3 +109,12 @@ func TestMembershipOnNamedStringMapKeys(t *testing.T) {
 		assert(false, evaluateBinary(op, map[tagKey]int{"beta": 1}, "alpha"), t)
 	}
 }
+
+// A map with interface keys, as yaml.v2 decodes, is searched by string key.
+func TestMembershipOnInterfaceMapKeys(t *testing.T) {
+	for _, op := range []string{"in", "contains"} {
+		assert(true, evaluateBinary(op, map[interface{}]interface{}{"beta": 1}, "beta"), t)
+		assert(false, evaluateBinary(op, map[interface{}]interface{}{"beta": 1}, "alpha"), t)
+		assert(false, evaluateBinary(op, map[interface{}]interface{}{1: "beta"}, "beta"), t)
+	}
+}

@@ -29,14 +29,21 @@ func (v InOperator) Binary(evaluator eval.Evaluator, haystack interface{}, needl
 		var needleString, error = evaluator.StringConvert(reflect.ValueOf(needle))
 		return error == nil && strings.Contains(tp.String(), needleString)
 	} else if tp.Kind() == reflect.Map {
-		// Only a map with string keys can hold the needle as a key; MapIndex
-		// panics on a key of another type.
+		// Only a map with string or interface keys can hold the needle as a
+		// key; MapIndex panics on a key of another type.
 		var keyType = tp.Type().Key()
-		if keyType.Kind() != reflect.String {
+		if keyType.Kind() != reflect.String && keyType.Kind() != reflect.Interface {
 			return false
 		}
 		var needleString, error = evaluator.StringConvert(reflect.ValueOf(needle))
-		return error == nil && tp.MapIndex(reflect.ValueOf(needleString).Convert(keyType)).IsValid()
+		if error != nil {
+			return false
+		}
+		var key = reflect.ValueOf(needleString)
+		if keyType.Kind() == reflect.String {
+			key = key.Convert(keyType)
+		}
+		return tp.MapIndex(key).IsValid()
 	}
 	return nil
 }
