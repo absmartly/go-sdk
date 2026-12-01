@@ -127,5 +127,7 @@ func TestMembershipOnMapsWithUnusableNeedlesOrKeys(t *testing.T) {
 		assert(false, evaluateBinary(op, map[string]int{"beta": 1}, []interface{}{"beta"}), t)
 		assert(false, evaluateBinary(op, map[interface{}]interface{}{"beta": 1}, map[string]interface{}{}), t)
 		assert(false, evaluateBinary(op, map[error]int{errors.New("beta"): 1}, "beta"), t)
+		assert(false, evaluateBinary(op, map[string]int{"": 1}, []interface{}{"x"}), t)
+		assert(false, evaluateBinary(op, map[string]int{"beta": 1}, "Beta"), t)
 	}
 }
