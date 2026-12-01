@@ -1,0 +1,188 @@
+package sdk
+
+import (
+	"errors"
+	"testing"
+	"time"
+)
+
+// settleWhenCalled settles the publisher's call i with err once it is made.
+func settleWhenCalled(t *testing.T, publisher *heldPublisher, i int, err error) chan struct{} {
+	var settled = make(chan struct{})
+	go func() {
+		defer close(settled)
+		var deadline = time.Now().Add(5 * time.Second)
+		for publisher.calls() <= i {
+			if time.Now().After(deadline) {
+				t.Errorf("publisher call %d never made", i)
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		publisher.settle(t, i, err)
+	}()
+	return settled
+}
+
+func closeErrorEvents(logger *MockEventLogger) []error {
+	var errs []error
+	for _, e := range logger.GetEvents() {
+		if e.EventType == Error {
+			errs = append(errs, e.Data.(error))
+		}
+	}
+	return errs
+}
+
+func closeEvents(logger *MockEventLogger) int {
+	var n = 0
+	for _, e := range logger.GetEvents() {
+		if e.EventType == Close {
+			n++
+		}
+	}
+	return n
+}
+
+func TestCloseWithErrorReturnsFailedFinalPublishAndRetries(t *testing.T) {
+	var publisher = &heldPublisher{}
+	var logger = &MockEventLogger{}
+	var ctx = createHeldPublisherContext(t, publisher, logger)
+	assertAny(nil, ctx.Track("goal1", nil), t)
+
+	var publishFailed = errors.New("Publish failed")
+	var settled = settleWhenCalled(t, publisher, 0, publishFailed)
+	var err = ctx.CloseWithError()
+	<-settled
+	if !errors.Is(err, publishFailed) {
+		t.Fatalf("CloseWithError returned %v, want %v", err, publishFailed)
+	}
+	// The Error event is logged before CloseWithError returns.
+	var errs = closeErrorEvents(logger)
+	if len(errs) != 1 || errs[0] != publishFailed {
+		t.Fatalf("Error events %v, want [%v]", errs, publishFailed)
+	}
+	assertAny(0, closeEvents(logger), t)
+	assertAny(false, ctx.IsClosed(), t)
+	assertAny(false, ctx.IsClosing(), t)
+	assertAny(int32(1), ctx.GetPendingCount(), t)
+
+	settled = settleWhenCalled(t, publisher, 1, nil)
+	assertAny(nil, ctx.CloseWithError(), t)
+	<-settled
+	assertAny(true, ctx.IsClosed(), t)
+	assertAny(int32(0), ctx.GetPendingCount(), t)
+	assertAny(1, closeEvents(logger), t)
+	assertAny(goalNames(publisher.event(t, 0).Goals), goalNames(publisher.event(t, 1).Goals), t)
+	assertAny([]string{"goal1"}, goalNames(publisher.event(t, 1).Goals), t)
+
+	// A closed context closes again without error and publishes nothing.
+	assertAny(nil, ctx.CloseWithError(), t)
+	assertAny(2, publisher.calls(), t)
+}
+
+func TestCloseLogsFailedFinalPublishAndKeepsEventsForRetry(t *testing.T) {
+	var publisher = &heldPublisher{}
+	var logger = &MockEventLogger{}
+	var ctx = createHeldPublisherContext(t, publisher, logger)
+	assertAny(nil, ctx.Track("goal1", nil), t)
+
+	var publishFailed = errors.New("Publish failed")
+	var settled = settleWhenCalled(t, publisher, 0, publishFailed)
+	ctx.Close()
+	<-settled
+	var errs = closeErrorEvents(logger)
+	if len(errs) != 1 || errs[0] != publishFailed {
+		t.Fatalf("Close returned before logging the failure as an Error event: %v", errs)
+	}
+	assertAny(0, closeEvents(logger), t)
+	assertAny(false, ctx.IsClosed(), t)
+	assertAny(int32(1), ctx.GetPendingCount(), t)
+
+	settled = settleWhenCalled(t, publisher, 1, nil)
+	ctx.Close()
+	<-settled
+	assertAny(true, ctx.IsClosed(), t)
+	assertAny(int32(0), ctx.GetPendingCount(), t)
+	assertAny([]string{"goal1"}, goalNames(publisher.event(t, 1).Goals), t)
+}
+
+func TestCloseAsyncSettlesWithFailedFinalPublish(t *testing.T) {
+	var publisher = &heldPublisher{}
+	var logger = &MockEventLogger{}
+	var ctx = createHeldPublisherContext(t, publisher, logger)
+	assertAny(nil, ctx.Track("goal1", nil), t)
+
+	closing, err := ctx.CloseAsync()
+	assertAny(nil, err, t)
+	var publishFailed = errors.New("Publish failed")
+	publisher.settle(t, 0, publishFailed)
+	if got := getWithTimeout(t, closing); !errors.Is(got, publishFailed) {
+		t.Fatalf("CloseAsync future settled with %v, want %v", got, publishFailed)
+	}
+	assertAny(false, ctx.IsClosed(), t)
+	assertAny(int32(1), ctx.GetPendingCount(), t)
+
+	// The retry goes through Publish, which sends the kept events.
+	var settled = settleWhenCalled(t, publisher, 1, nil)
+	assertAny(nil, ctx.Publish(), t)
+	<-settled
+	assertAny(int32(0), ctx.GetPendingCount(), t)
+	assertAny([]string{"goal1"}, goalNames(publisher.event(t, 1).Goals), t)
+	assertAny(nil, ctx.CloseWithError(), t)
+	assertAny(true, ctx.IsClosed(), t)
+	assertAny(2, publisher.calls(), t)
+}
+
+func TestCloseWithErrorSucceedsWithNothingQueued(t *testing.T) {
+	var publisher = &heldPublisher{}
+	var logger = &MockEventLogger{}
+	var ctx = createHeldPublisherContext(t, publisher, logger)
+	assertAny(nil, ctx.CloseWithError(), t)
+	assertAny(true, ctx.IsClosed(), t)
+	assertAny(0, publisher.calls(), t)
+	assertAny(0, len(closeErrorEvents(logger)), t)
+	assertAny(1, closeEvents(logger), t)
+}
+
+// A logger that closes the context receives the failure too.
+type closeWithErrorLogger struct {
+	ctx  *Context
+	err  chan error
+	done bool
+}
+
+func (l *closeWithErrorLogger) HandleEvent(_ Context, event EventType, _ interface{}) {
+	if event == Goal && !l.done {
+		l.done = true
+		l.err <- l.ctx.CloseWithError()
+	}
+}
+
+func TestCloseWithErrorFromLoggerReturnsFailure(t *testing.T) {
+	var publisher = &heldPublisher{}
+	var logger = &closeWithErrorLogger{err: make(chan error, 1)}
+	setUp()
+	var config = CreateDefaultContextConfig()
+	config.Units_ = units
+	config.PublishDelay_ = -1
+	config.RefreshInterval_ = 0
+	config.EventLogger_ = logger
+	var ctx = createTrackedContext(clock, config, dataFutureReady, dataProvider, publisher, logger, variableParser, audienceMatcher)
+	logger.ctx = ctx
+
+	var publishFailed = errors.New("Publish failed")
+	var settled = settleWhenCalled(t, publisher, 0, publishFailed)
+	go func() { _ = ctx.Track("goal1", nil) }()
+	select {
+	case err := <-logger.err:
+		if !errors.Is(err, publishFailed) {
+			t.Fatalf("CloseWithError from a logger returned %v, want %v", err, publishFailed)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("CloseWithError from a logger hung")
+	}
+	<-settled
+	assertAny(false, ctx.IsClosed(), t)
+	assertAny(int32(1), ctx.GetPendingCount(), t)
+}

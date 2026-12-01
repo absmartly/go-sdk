@@ -2717,6 +2717,10 @@ func (c *Context) Refresh() {
 	ft.Join(context.Background())
 }
 
+// CloseAsync starts or joins a close. Its error is always nil; a failed final
+// publish settles the returned future with the publisher's error, logs it as
+// an Error event, and leaves the events queued and the context open for a
+// retry.
 func (c *Context) CloseAsync() (*future.Future, error) {
 	closing, _ := c.live().closeAttempt()
 	return closing, nil
@@ -2886,14 +2890,23 @@ func (c *Context) waitPublishLogs() {
 // Close closes the context and, like v1.1.x, returns after the Close event
 // has been logged. Called from inside an event logger of this context, it
 // only waits for the close itself: logger delivery cannot finish until that
-// logger returns.
+// logger returns. Close cannot return the error of a failed final publish;
+// use CloseWithError to receive it.
 func (c *Context) Close() {
+	_ = c.CloseWithError()
+}
+
+// CloseWithError is Close, returning the error of a failed final publish.
+// The failure is also logged as an Error event, the events stay queued and
+// the context stays open, so a later Close, CloseWithError or Publish can
+// send them again. It returns nil once the context is closed.
+func (c *Context) CloseWithError() error {
 	c = c.live()
 	var st = c.state()
 	if st.loggers_ != nil && st.loggers_.current() {
 		closing, _ := c.closeAttempt()
-		closing.Join(context.Background())
-		return
+		var _, err = closing.Get(context.Background())
+		return err
 	}
 	// A deserializer calling Close lends the gate to the publishes it waits
 	// for, as Publish does to its own, from before the close starts its
@@ -2901,7 +2914,9 @@ func (c *Context) Close() {
 	var wait, end = st.lendPublishes()
 	defer end()
 	_, finalized := c.closeAttempt()
-	wait(func() { finalized.Join(context.Background()) })
+	var err error
+	wait(func() { _, err = finalized.Get(context.Background()) })
+	return err
 }
 
 // assignmentState is what validCachedAssignment found for a cached assignment.
