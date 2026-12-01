@@ -292,3 +292,58 @@ func TestCloseReturnsFirstObservedFailureOfPublishesInFlight(t *testing.T) {
 	assertAny(false, ctx.IsClosed(), t)
 	assertAny(int32(2), ctx.GetPendingCount(), t)
 }
+
+// scriptedPublisher holds the calls listed in held and fails every other
+// call immediately with err.
+type scriptedPublisher struct {
+	heldPublisher
+	held map[int]bool
+	err  error
+}
+
+func (p *scriptedPublisher) Publish(context Context, event jsonmodels.PublishEvent) *future.Future {
+	p.mu.Lock()
+	var call = len(p.events)
+	p.mu.Unlock()
+	var result = p.heldPublisher.Publish(context, event)
+	if !p.held[call] {
+		p.mu.Lock()
+		var done = p.settles[call]
+		p.mu.Unlock()
+		done(nil, p.err)
+	}
+	return result
+}
+
+// A close whose own final publish fails immediately returns that error, even
+// when an earlier publish still in flight fails afterwards.
+func TestCloseReturnsItsOwnImmediateFailureOverLaterInFlightFailure(t *testing.T) {
+	var earlier = errors.New("earlier publish failed")
+	var own = errors.New("close publish failed")
+	var publisher = &scriptedPublisher{held: map[int]bool{0: true}, err: own}
+	setUp()
+	var config = CreateDefaultContextConfig()
+	config.Units_ = units
+	config.PublishDelay_ = -1
+	config.RefreshInterval_ = 0
+	var ctx = createTrackedContext(clock, config, dataFutureReady, dataProvider, publisher, nil, variableParser, audienceMatcher)
+
+	assertAny(nil, ctx.Track("goal1", nil), t)
+	published, err := ctx.PublishAsync()
+	assertAny(nil, err, t)
+	assertAny(nil, ctx.Track("goal2", nil), t)
+
+	closing, err := ctx.CloseAsync()
+	assertAny(nil, err, t)
+	assertAny(2, publisher.calls(), t)
+	if closing.Ready() {
+		t.Fatal("close settled before the publish in flight")
+	}
+	publisher.settle(t, 0, earlier)
+	assertAny(earlier, getWithTimeout(t, published), t)
+	if got := getWithTimeout(t, closing); !errors.Is(got, own) {
+		t.Fatalf("CloseAsync future settled with %v, want %v", got, own)
+	}
+	assertAny(false, ctx.IsClosed(), t)
+	assertAny(int32(2), ctx.GetPendingCount(), t)
+}

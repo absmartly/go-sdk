@@ -2534,7 +2534,7 @@ func (c *Context) PublishAsync() (*future.Future, error) {
 		return nil, err
 	}
 
-	var result, _ = c.flush()
+	var result, _, _ = c.flush()
 	return result, nil
 }
 
@@ -2543,7 +2543,7 @@ func (c *Context) Publish() error {
 	if err := c.CheckNotClosed(); err != nil {
 		return err
 	}
-	var result, op = c.flush()
+	var result, op, _ = c.flush()
 	if op != nil && !result.Ready() {
 		// A deserializer calling Publish lends the gate to the publish's
 		// logger, as Refresh does to its own.
@@ -2767,7 +2767,7 @@ func (c *Context) closeAttempt() (*future.Future, *future.Future) {
 
 	c.ClearRefreshTimer()
 
-	c.Flush()
+	var _, _, own = c.flush()
 
 	var failureLock sync.Mutex
 	var failure error
@@ -2810,6 +2810,15 @@ func (c *Context) closeAttempt() (*future.Future, *future.Future) {
 		failureLock.Lock()
 		var err = failure
 		failureLock.Unlock()
+		// The close's own final publish decides its error when it failed,
+		// whichever publish in flight failed first. It is no longer in flight,
+		// so Get only waits for the settlement that follows its removal, which
+		// takes no lock held here.
+		if own != nil {
+			if _, ownErr := own.Get(context.Background()); ownErr != nil {
+				err = ownErr
+			}
+		}
 		if err == nil && c.PendingCount_.Load().(int32) > 0 {
 			// A publisher that returns a future that has already failed settles
 			// before the snapshot above, so its error is only known here.
@@ -4578,13 +4587,13 @@ func (c *Context) SetDataFailed(err error) {
 }
 
 func (c *Context) Flush() *future.Future {
-	var result, _ = c.flush()
+	var result, _, _ = c.flush()
 	return result
 }
 
 // flush is Flush, also returning the operation that runs the publish's event
-// logger, or nil when nothing was sent.
-func (c *Context) flush() (*future.Future, *gateOperation) {
+// logger and the publish's transport outcome, both nil when nothing was sent.
+func (c *Context) flush() (*future.Future, *gateOperation, *future.Future) {
 	c = c.live()
 	var st = c.state()
 	c.ClearTimeout()
@@ -4681,7 +4690,7 @@ func (c *Context) flush() (*future.Future, *gateOperation) {
 					settledDone(nil, err)
 				})
 
-			return result, op
+			return result, op, settled
 		}
 	} else {
 		c.EventLock_.Lock()
@@ -4693,7 +4702,7 @@ func (c *Context) flush() (*future.Future, *gateOperation) {
 
 	result, done := future.New()
 	done(nil, nil)
-	return result, nil
+	return result, nil, nil
 }
 
 func (st *contextState) addInflight(f *future.Future) {
