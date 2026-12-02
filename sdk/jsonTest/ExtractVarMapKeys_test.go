@@ -209,3 +209,15 @@ func TestSharedPointerChainsResolveOncePerComparison(t *testing.T) {
 		}
 	}
 }
+
+func TestSmallCollectionComparisonDoesNotAllocate(t *testing.T) {
+	x := 1
+	for _, data := range [][]interface{}{{1, "x", true, 3.0}, {&x, &x, &x, &x}} {
+		lhs, rhs := reflect.ValueOf(data), reflect.ValueOf(append([]interface{}(nil), data...))
+		evaluator := eval.Evaluator{}
+		assert(0, evaluator.Compare(lhs, rhs), t)
+		if allocs := testing.AllocsPerRun(20, func() { evaluator.Compare(lhs, rhs) }); allocs != 0 {
+			t.Errorf("small collection comparison allocated %v times", allocs)
+		}
+	}
+}

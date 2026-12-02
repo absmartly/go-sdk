@@ -342,7 +342,73 @@ func (c *comparison) seen(v visit) bool {
 }
 
 func deepEquals(lhs reflect.Value, rhs reflect.Value) bool {
+	var budget = 32
+	var equal = compareSmall(lhs, rhs, &budget)
+	if budget >= 0 {
+		return equal
+	}
 	return deepEqualsVisited(lhs, rhs, 0, 0, &comparison{})
+}
+
+// compareSmall needs no identity bookkeeping. Each descent or indirection
+// spends a step; exhaustion restarts the comparison with cycle tracking.
+func compareSmall(lhs, rhs reflect.Value, budget *int) bool {
+	*budget--
+	if *budget < 0 {
+		return false
+	}
+	lhs = numberValue(unwrapSmall(lhs, budget))
+	rhs = numberValue(unwrapSmall(rhs, budget))
+	if *budget < 0 {
+		return false
+	}
+	if !lhs.IsValid() || !rhs.IsValid() {
+		return !lhs.IsValid() && !rhs.IsValid()
+	}
+	if lf, ok := toFloat(lhs); ok {
+		rf, rok := toFloat(rhs)
+		return rok && (lf == rf || (math.IsNaN(lf) && math.IsNaN(rf)))
+	}
+	switch lhs.Kind() {
+	case reflect.Slice, reflect.Array:
+		if (rhs.Kind() != reflect.Slice && rhs.Kind() != reflect.Array) || lhs.Len() != rhs.Len() {
+			return false
+		}
+		for i := 0; i < lhs.Len(); i++ {
+			if !compareSmall(lhs.Index(i), rhs.Index(i), budget) {
+				return false
+			}
+		}
+		return true
+	case reflect.Map:
+		if rhs.Kind() != reflect.Map || lhs.Len() != rhs.Len() {
+			return false
+		}
+		iter := lhs.MapRange()
+		for iter.Next() {
+			key := iter.Key()
+			if !key.Type().AssignableTo(rhs.Type().Key()) {
+				return false
+			}
+			rv := rhs.MapIndex(key)
+			if !rv.IsValid() || !compareSmall(iter.Value(), rv, budget) {
+				return false
+			}
+		}
+		return true
+	}
+	return lhs.Kind() == rhs.Kind() && reflect.DeepEqual(lhs.Interface(), rhs.Interface())
+}
+
+func unwrapSmall(v reflect.Value, budget *int) reflect.Value {
+	for v.Kind() == reflect.Interface || v.Kind() == reflect.Ptr {
+		*budget--
+		if *budget < 0 || v.IsNil() {
+			return reflect.Value{}
+		}
+		v = v.Elem()
+	}
+	return v
 }
 
 // address is where the slice, map or array v, reached from source through
