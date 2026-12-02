@@ -671,6 +671,16 @@ func sameAddressPair(left bool) interface{} {
 	return append(list, outer, &outer[0])
 }
 
+// pairArray is n levels of a two-element array, held by value, of the same
+// value one level down: the smallest array recorded by its box.
+func pairArray(n int) interface{} {
+	var value interface{} = "leaf"
+	for i := 0; i < n; i++ {
+		value = [2]interface{}{value, value}
+	}
+	return value
+}
+
 type stringerArray [16]fmt.Stringer
 
 func (stringerArray) String() string { return "array" }
@@ -734,6 +744,7 @@ func TestMembershipOnDeepAndSharedAttributesMatches(t *testing.T) {
 		{"different types at one address", []interface{}{sameAddressPair(true)}, sameAddressPair(false), 0},
 		{"shared value arrays behind an interface with methods", []interface{}{sharedStringerArray(12)}, sharedStringerArray(12), 1},
 		{"pointer-shaped value array and its pointee", []interface{}{pointerShapedPair(true)}, pointerShapedPair(false), 0},
+		{"shared two-element value arrays", []interface{}{pairArray(30)}, pairArray(30), 1},
 	}
 	for _, c := range cases {
 		for _, op := range []string{"in", "contains"} {

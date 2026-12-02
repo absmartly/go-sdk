@@ -355,10 +355,20 @@ func unwrapBoxed(v reflect.Value) (reflect.Value, reflect.Value) {
 func deepEqualsVisited(lhs reflect.Value, rhs reflect.Value, c *comparison) bool {
 	c.depth++
 	c.steps++
-	defer func() { c.depth-- }()
+	var result = deepEqualsAt(lhs, rhs, c)
+	c.depth--
+	return result
+}
+
+func deepEqualsAt(lhs reflect.Value, rhs reflect.Value, c *comparison) bool {
 	var lhsBox, rhsBox reflect.Value
-	lhs, lhsBox = unwrapBoxed(lhs)
-	rhs, rhsBox = unwrapBoxed(rhs)
+	if c.depth < trackDepth && c.steps < trackSteps {
+		// Nothing is recorded yet, so the boxes are not needed.
+		lhs, rhs = unwrap(lhs), unwrap(rhs)
+	} else {
+		lhs, lhsBox = unwrapBoxed(lhs)
+		rhs, rhsBox = unwrapBoxed(rhs)
+	}
 	lhs, rhs = numberValue(lhs), numberValue(rhs)
 	if !lhs.IsValid() || !rhs.IsValid() {
 		return !lhs.IsValid() && !rhs.IsValid()
