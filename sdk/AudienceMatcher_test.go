@@ -1,6 +1,7 @@
 package sdk
 
 import (
+	"fmt"
 	"testing"
 	"time"
 )
@@ -670,6 +671,44 @@ func sameAddressPair(left bool) interface{} {
 	return append(list, outer, &outer[0])
 }
 
+type stringerArray [16]fmt.Stringer
+
+func (stringerArray) String() string { return "array" }
+
+// sharedStringerArray is sharedValueArray boxed in fmt.Stringer instead of
+// interface{}.
+func sharedStringerArray(n int) interface{} {
+	var value fmt.Stringer = stringerArray{}
+	for i := 0; i < n; i++ {
+		var array stringerArray
+		for j := range array {
+			array[j] = value
+		}
+		value = array
+	}
+	return value
+}
+
+// pointerArray is an array whose interface box holds its only element, a
+// pointer, as the box's data word.
+type pointerArray [1]*pointerArray
+
+// pointerShapedPair is a long list ending in a pointerArray boxed by value
+// and then, with left, that same value again, or otherwise the different
+// array its element points to.
+func pointerShapedPair(left bool) interface{} {
+	var inner = &pointerArray{}
+	var outer = pointerArray{inner}
+	var list = make([]interface{}, 0, 302)
+	for i := 0; i < 300; i++ {
+		list = append(list, float64(i))
+	}
+	if left {
+		return append(list, outer, outer)
+	}
+	return append(list, outer, inner)
+}
+
 func TestMembershipOnDeepAndSharedAttributesMatches(t *testing.T) {
 	var selfMapA = map[string]interface{}{}
 	selfMapA["x"] = selfMapA
@@ -693,6 +732,8 @@ func TestMembershipOnDeepAndSharedAttributesMatches(t *testing.T) {
 		{"shared value arrays", []interface{}{sharedValueArray(12)}, sharedValueArray(12), 1},
 		{"lists of shared array pointers", []interface{}{wideList(16, 12)}, sharedArray(12), 1},
 		{"different types at one address", []interface{}{sameAddressPair(true)}, sameAddressPair(false), 0},
+		{"shared value arrays behind an interface with methods", []interface{}{sharedStringerArray(12)}, sharedStringerArray(12), 1},
+		{"pointer-shaped value array and its pointee", []interface{}{pointerShapedPair(true)}, pointerShapedPair(false), 0},
 	}
 	for _, c := range cases {
 		for _, op := range []string{"in", "contains"} {

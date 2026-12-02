@@ -314,9 +314,14 @@ func seen(lhs, lhsBox, rhs, rhsBox reflect.Value, c *comparison) bool {
 }
 
 // address is where a slice's or map's data, or an array, lives; 0 for a nil
-// slice or map. An array held by value in an interface, box, has no address
-// of its own, so it is identified by the interface's data word, which every
-// copy of that interface value shares.
+// slice or map, or an array with no address of its own.
+//
+// An array held by value in an interface, box, is identified by the
+// interface's data word, which every copy of that interface value shares.
+// The word points to the array when the array is larger than a pointer; a
+// smaller one may be stored in the word itself, so it gets no address. Such
+// an array can only nest through a pointer or a map, which have addresses of
+// their own.
 func address(v reflect.Value, box reflect.Value) uintptr {
 	if v.Kind() != reflect.Array {
 		return v.Pointer()
@@ -324,7 +329,7 @@ func address(v reflect.Value, box reflect.Value) uintptr {
 	if v.CanAddr() {
 		return v.UnsafeAddr()
 	}
-	if box.IsValid() && box.Kind() == reflect.Interface && box.NumMethod() == 0 {
+	if box.IsValid() && box.Kind() == reflect.Interface && box.CanInterface() && v.Type().Size() > unsafe.Sizeof(uintptr(0)) {
 		var boxed = box.Interface()
 		return uintptr((*[2]unsafe.Pointer)(unsafe.Pointer(&boxed))[1])
 	}
