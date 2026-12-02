@@ -43,3 +43,50 @@ func TestNullArgumentsAndVarsEvaluateWithoutPanic(t *testing.T) {
 	var expr = []interface{}{map[string]interface{}{"contains": []interface{}{map[string]interface{}{"var": "tags"}, map[string]interface{}{"value": "beta"}}}}
 	assert(false, jsonexpr.EvaluateBooleanExpr(expr, nil), t)
 }
+
+func TestDeepJSONAudienceValuesStillCompareEqual(t *testing.T) {
+	var deep interface{} = "x"
+	for i := 0; i < 70; i++ {
+		deep = []interface{}{deep}
+	}
+	for _, op := range []string{"eq", "in", "contains"} {
+		var haystack interface{} = deep
+		if op != "eq" {
+			haystack = []interface{}{deep}
+		}
+		var expr = []interface{}{map[string]interface{}{op: []interface{}{map[string]interface{}{"value": haystack}, map[string]interface{}{"value": deep}}}}
+		assert(true, jsonexpr.EvaluateBooleanExpr(expr, nil), t)
+	}
+}
+
+// Two slices sharing a backing array but differing in length are separate
+// comparisons: an equal prefix does not make the longer slices equal.
+func TestDeepEqualsComparesSharedArraysByLength(t *testing.T) {
+	var a = []interface{}{1, 2, 3}
+	var b = []interface{}{1, 2, 4}
+	var expr = []interface{}{map[string]interface{}{"eq": []interface{}{map[string]interface{}{"var": "h"}, map[string]interface{}{"var": "n"}}}}
+	// Nested past the depth from which pairs are recorded.
+	var nest = func(v interface{}) interface{} {
+		for i := 0; i < 10; i++ {
+			v = []interface{}{v}
+		}
+		return v
+	}
+	assert(false, jsonexpr.EvaluateBooleanExpr(expr, map[string]interface{}{"h": nest([]interface{}{a[:2], a}), "n": nest([]interface{}{b[:2], b})}), t)
+	assert(true, jsonexpr.EvaluateBooleanExpr(expr, map[string]interface{}{"h": nest([]interface{}{a[:2], a[:2]}), "n": nest([]interface{}{b[:2], b[:2]})}), t)
+}
+
+// Comparing a wide list of shallow lists records no pairs, so it allocates
+// no more than the comparison's own values do.
+func TestShallowListComparisonRecordsNoPairs(t *testing.T) {
+	var haystack = make([]interface{}, 0, 40)
+	for i := 0; i < 40; i++ {
+		haystack = append(haystack, []interface{}{"a", float64(i)})
+	}
+	var evaluator = eval.Evaluator{}
+	var lhs, rhs = reflect.ValueOf(haystack), reflect.ValueOf(append([]interface{}(nil), haystack...))
+	var allocs = testing.AllocsPerRun(20, func() { evaluator.Compare(lhs, rhs) })
+	if allocs > 0 {
+		t.Errorf("comparing shallow lists allocated %v times", allocs)
+	}
+}

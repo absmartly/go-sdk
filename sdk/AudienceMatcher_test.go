@@ -577,3 +577,60 @@ func TestMembershipOnCyclicAttributesReturns(t *testing.T) {
 		}
 	}
 }
+
+// nestedList is value wrapped in n single-element lists.
+func nestedList(n int, value interface{}) interface{} {
+	for i := 0; i < n; i++ {
+		value = []interface{}{value}
+	}
+	return value
+}
+
+// sharedList is n levels of a two-element list whose elements are the same
+// list one level down, so it has 2^n paths but no cycle.
+func sharedList(n int) interface{} {
+	var value interface{} = "leaf"
+	for i := 0; i < n; i++ {
+		value = []interface{}{value, value}
+	}
+	return value
+}
+
+func TestMembershipOnDeepAndSharedAttributesMatches(t *testing.T) {
+	var selfMapA = map[string]interface{}{}
+	selfMapA["x"] = selfMapA
+	var selfMapB = map[string]interface{}{}
+	selfMapB["x"] = selfMapB
+	var cases = []struct {
+		name     string
+		haystack interface{}
+		needle   interface{}
+		variant  int
+	}{
+		{"deep equal lists", []interface{}{nestedList(70, "x")}, nestedList(70, "x"), 1},
+		{"deep different lists", []interface{}{nestedList(70, "x")}, nestedList(70, "y"), 0},
+		{"shared sublists", []interface{}{sharedList(40)}, sharedList(40), 1},
+		{"self-containing maps", []interface{}{selfMapA}, selfMapB, 1},
+	}
+	for _, c := range cases {
+		for _, op := range []string{"in", "contains"} {
+			var experiment = ruleExperiment("exp", "")
+			experiment.Split = []float64{0, 1, 0}
+			experiment.Audience = `{"filter":[{"` + op + `":[{"var":"h"},{"var":"n"}]}]}`
+			experiment.AudienceStrict = true
+			var ctx, _ = newRuleContext(t, "production", withUnit(), experiment)
+			assertAny(nil, ctx.SetAttribute("h", c.haystack), t)
+			assertAny(nil, ctx.SetAttribute("n", c.needle), t)
+			var done = make(chan int, 1)
+			go func() { done <- treatment(t, ctx, "exp") }()
+			select {
+			case variant := <-done:
+				if variant != c.variant {
+					t.Errorf("%s, %s: variant %d, want %d", c.name, op, variant, c.variant)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s, %s: read did not return", c.name, op)
+			}
+		}
+	}
+}

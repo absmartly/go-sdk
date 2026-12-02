@@ -232,9 +232,8 @@ func numberValue(x reflect.Value) reflect.Value {
 	return x
 }
 
-// maxDepth bounds how far unwrap and deepEquals follow a value, so a value
-// that contains itself (a cyclic slice, a pointer to itself) ends instead of
-// overflowing the stack or looping forever. JSON nests far less deeply.
+// maxDepth bounds how many pointers or interfaces unwrap follows, so a
+// pointer to itself ends instead of looping forever.
 const maxDepth = 64
 
 func unwrap(v reflect.Value) reflect.Value {
@@ -264,14 +263,50 @@ func toFloat(v reflect.Value) (float64, bool) {
 	return 0, false
 }
 
-func deepEquals(lhs reflect.Value, rhs reflect.Value) bool {
-	return deepEqualsAt(lhs, rhs, 0)
+// visit is a pair of slices or maps being compared, as reflect.DeepEqual
+// records them.
+type visit struct {
+	lhs, rhs uintptr
+	length   int
+	typ      reflect.Type
 }
 
-func deepEqualsAt(lhs reflect.Value, rhs reflect.Value, depth int) bool {
-	if depth == maxDepth {
+// trackDepth is the nesting depth from which deepEquals records the pairs it
+// compares. Shallower comparisons, all ordinary audience values, record
+// nothing and so allocate nothing.
+const trackDepth = 8
+
+// comparison is the state of one deepEquals call.
+type comparison struct {
+	depth   int
+	visited map[visit]bool
+}
+
+func deepEquals(lhs reflect.Value, rhs reflect.Value) bool {
+	return deepEqualsVisited(lhs, rhs, &comparison{})
+}
+
+// seen reports whether lhs and rhs were already compared, recording them if
+// not. A pair compared again is either a cycle, or shared data whose first
+// comparison decides the result, so it counts as equal: this ends cyclic
+// values and keeps shared ones linear.
+func seen(lhs reflect.Value, rhs reflect.Value, c *comparison) bool {
+	if c.depth < trackDepth || lhs.Pointer() == 0 || rhs.Pointer() == 0 {
 		return false
 	}
+	var v = visit{lhs.Pointer(), rhs.Pointer(), lhs.Len(), lhs.Type()}
+	if c.visited == nil {
+		c.visited = map[visit]bool{}
+	} else if c.visited[v] {
+		return true
+	}
+	c.visited[v] = true
+	return false
+}
+
+func deepEqualsVisited(lhs reflect.Value, rhs reflect.Value, c *comparison) bool {
+	c.depth++
+	defer func() { c.depth-- }()
 	lhs = numberValue(unwrap(lhs))
 	rhs = numberValue(unwrap(rhs))
 	if !lhs.IsValid() || !rhs.IsValid() {
@@ -291,8 +326,11 @@ func deepEqualsAt(lhs reflect.Value, rhs reflect.Value, depth int) bool {
 		if lhs.Len() != rhs.Len() {
 			return false
 		}
+		if lhs.Kind() == reflect.Slice && rhs.Kind() == reflect.Slice && seen(lhs, rhs, c) {
+			return true
+		}
 		for i := 0; i < lhs.Len(); i++ {
-			if !deepEqualsAt(lhs.Index(i), rhs.Index(i), depth+1) {
+			if !deepEqualsVisited(lhs.Index(i), rhs.Index(i), c) {
 				return false
 			}
 		}
@@ -301,6 +339,9 @@ func deepEqualsAt(lhs reflect.Value, rhs reflect.Value, depth int) bool {
 		if rhs.Kind() != reflect.Map || lhs.Len() != rhs.Len() {
 			return false
 		}
+		if seen(lhs, rhs, c) {
+			return true
+		}
 		iter := lhs.MapRange()
 		for iter.Next() {
 			key := iter.Key()
@@ -308,7 +349,7 @@ func deepEqualsAt(lhs reflect.Value, rhs reflect.Value, depth int) bool {
 				return false
 			}
 			rv := rhs.MapIndex(key)
-			if !rv.IsValid() || !deepEqualsAt(iter.Value(), rv, depth+1) {
+			if !rv.IsValid() || !deepEqualsVisited(iter.Value(), rv, c) {
 				return false
 			}
 		}
