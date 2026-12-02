@@ -7,6 +7,8 @@ import (
 	"strings"
 )
 
+var stringType = reflect.TypeOf("")
+
 type InOperator struct {
 	BinaryOperator
 }
@@ -32,7 +34,7 @@ func (v InOperator) Binary(evaluator eval.Evaluator, haystack interface{}, needl
 		// Only a map whose keys can hold a string can hold the needle as a
 		// key; MapIndex panics on a key of another type.
 		var keyType = tp.Type().Key()
-		if keyType.Kind() != reflect.String && !reflect.TypeOf("").AssignableTo(keyType) {
+		if keyType != stringType && keyType.Kind() != reflect.String && !stringType.AssignableTo(keyType) {
 			return false
 		}
 		var needleString, error = evaluator.StringConvert(reflect.ValueOf(needle))
@@ -40,7 +42,7 @@ func (v InOperator) Binary(evaluator eval.Evaluator, haystack interface{}, needl
 			return false
 		}
 		var key = reflect.ValueOf(needleString)
-		if keyType.Kind() == reflect.String {
+		if keyType != stringType && keyType.Kind() == reflect.String {
 			key = key.Convert(keyType)
 		}
 		return tp.MapIndex(key).IsValid()

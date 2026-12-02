@@ -185,9 +185,9 @@ func (e Evaluator) ExtractVar(path string) interface{} {
 			// A path segment is a string: MapIndex panics on a map whose keys
 			// cannot hold one, so such a map has no value at that path.
 			var keyType = tp.Key()
-			if keyType.Kind() == reflect.String || reflect.TypeOf("").AssignableTo(keyType) {
+			if keyType == stringType || keyType.Kind() == reflect.String || stringType.AssignableTo(keyType) {
 				var key = reflect.ValueOf(frags[i])
-				if keyType.Kind() == reflect.String {
+				if keyType != stringType && keyType.Kind() == reflect.String {
 					key = key.Convert(keyType)
 				}
 				var tmp = vlof.MapIndex(key)
@@ -209,6 +209,8 @@ func (e Evaluator) ExtractVar(path string) interface{} {
 }
 
 var jsonNumberType = reflect.TypeOf(json.Number(""))
+
+var stringType = reflect.TypeOf("")
 
 // numberValue is a json.Number (a value decoded with UseNumber) as the
 // float64 it denotes, as the JS SDK holds every JSON number: a literal
