@@ -96,10 +96,10 @@ type contextState struct {
 	refresh_   *refreshOperation
 	// inflight_ holds the publishes that have been sent and not yet settled. Guarded by stateLock_.
 	inflight_ []*future.Future
-	// requeueErr_ is the error of the last publish whose events were put back
-	// in the queue, so a close that finds them can return it. Guarded by
-	// EventLock_.
-	requeueErr_ error
+	// closeFailure_ records the failure of each publish whose events are put
+	// back in the queue while a close attempt runs, so the close can return
+	// the first. Nil when no close is running. Guarded by EventLock_.
+	closeFailure_ func(error)
 
 	attrsSeq_ int32
 
@@ -2767,8 +2767,6 @@ func (c *Context) closeAttempt() (*future.Future, *future.Future) {
 
 	c.ClearRefreshTimer()
 
-	var _, _, own = c.flush()
-
 	var failureLock sync.Mutex
 	var failure error
 	var recordFailure = func(err error) {
@@ -2781,6 +2779,13 @@ func (c *Context) closeAttempt() (*future.Future, *future.Future) {
 		}
 		failureLock.Unlock()
 	}
+	// Record failures from before the flush, so one that settles during it,
+	// before the first snapshot, still counts in the order it happened.
+	c.EventLock_.Lock()
+	st.closeFailure_ = recordFailure
+	c.EventLock_.Unlock()
+
+	var _, _, own = c.flush()
 
 	// settle waits for every publish in flight and then decides, under
 	// EventLock_, whether the context can be sealed. A publish that fails puts
@@ -2820,16 +2825,12 @@ func (c *Context) closeAttempt() (*future.Future, *future.Future) {
 			}
 		}
 		if err == nil && c.PendingCount_.Load().(int32) > 0 {
-			// A publisher that returns a future that has already failed settles
-			// before the snapshot above, so its error is only known here.
-			err = st.requeueErr_
-			if err == nil {
-				err = errors.New("close left unsent events: an earlier publish failed")
-			}
+			err = errors.New("close left unsent events: an earlier publish failed")
 		}
 		if err == nil {
 			c.Closed_.Store(true)
 		}
+		st.closeFailure_ = nil
 		c.EventLock_.Unlock()
 
 		if err != nil {
@@ -4868,7 +4869,9 @@ func (c *Context) requeueEvents(st *contextState, exposures []jsonmodels.Exposur
 	defer c.EventLock_.Unlock()
 	// st is the state flush resolved: resolving it here could take
 	// ContextLock_, which a snapshot holds while it waits for EventLock_.
-	st.requeueErr_ = cause
+	if st.closeFailure_ != nil {
+		st.closeFailure_(cause)
+	}
 
 	// Build new slices. The publisher can still hold the event that references
 	// the failed batch, so the batch slices must not be changed.

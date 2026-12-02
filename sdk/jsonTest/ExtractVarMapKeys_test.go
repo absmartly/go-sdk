@@ -25,3 +25,11 @@ func TestExtractVarMapKeyTypes(t *testing.T) {
 	assert("yes", evaluator.ExtractVar("strings/beta"), t)
 	assert(nil, evaluator.ExtractVar("strings/Beta"), t)
 }
+
+func TestExtractVarListIndexBounds(t *testing.T) {
+	var evaluator = eval.Evaluator{Vars: map[string]interface{}{"groups": []string{"beta", "gamma"}}}
+	assert("beta", evaluator.ExtractVar("groups/0"), t)
+	assert("gamma", evaluator.ExtractVar("groups/1"), t)
+	assert(nil, evaluator.ExtractVar("groups/2"), t)
+	assert(nil, evaluator.ExtractVar("groups/-1"), t)
+}

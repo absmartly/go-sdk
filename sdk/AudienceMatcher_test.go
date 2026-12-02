@@ -493,16 +493,7 @@ func TestMembershipOnIncompatibleMapKeysServesControl(t *testing.T) {
 		var ctx, _ = newRuleContext(t, "production", withUnit(), experiment)
 		assertAny(nil, ctx.SetAttribute("tags", map[int]string{1: "beta"}), t)
 
-		var variant int
-		func() {
-			defer func() {
-				if r := recover(); r != nil {
-					t.Fatalf("%s: GetTreatment panicked: %v", op, r)
-				}
-			}()
-			variant = treatment(t, ctx, "exp")
-		}()
-		assertAny(0, variant, t)
+		assertAny(0, treatment(t, ctx, "exp"), t)
 		assertAny(true, expectExposures(t, ctx, 1)[0].AudienceMismatch, t)
 	}
 }
@@ -516,16 +507,21 @@ func TestMembershipOnNestedIncompatibleMapKeysServesControl(t *testing.T) {
 		var ctx, _ = newRuleContext(t, "production", withUnit(), experiment)
 		assertAny(nil, ctx.SetAttribute("groups", map[int][]string{1: {"beta"}}), t)
 
-		var variant int
-		func() {
-			defer func() {
-				if r := recover(); r != nil {
-					t.Fatalf("%s: GetTreatment panicked: %v", op, r)
-				}
-			}()
-			variant = treatment(t, ctx, "exp")
-		}()
-		assertAny(0, variant, t)
+		assertAny(0, treatment(t, ctx, "exp"), t)
+		assertAny(true, expectExposures(t, ctx, 1)[0].AudienceMismatch, t)
+	}
+}
+
+func TestMembershipOnNegativeListIndexServesControl(t *testing.T) {
+	for _, op := range []string{"in", "contains"} {
+		var experiment = ruleExperiment("exp", "")
+		experiment.Split = []float64{0, 1, 0}
+		experiment.Audience = `{"filter":[{"` + op + `":[{"var":"groups/-1"},{"value":"beta"}]}]}`
+		experiment.AudienceStrict = true
+		var ctx, _ = newRuleContext(t, "production", withUnit(), experiment)
+		assertAny(nil, ctx.SetAttribute("groups", []string{"beta"}), t)
+
+		assertAny(0, treatment(t, ctx, "exp"), t)
 		assertAny(true, expectExposures(t, ctx, 1)[0].AudienceMismatch, t)
 	}
 }

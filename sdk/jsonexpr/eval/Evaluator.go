@@ -173,7 +173,7 @@ func (e Evaluator) ExtractVar(path string) interface{} {
 		var value interface{}
 		if tp.Kind() == reflect.Slice || tp.Kind() == reflect.Array {
 			if result, err := strconv.ParseInt(frags[i], 10, 32); err == nil {
-				if vlof.Len() <= int(result) {
+				if result < 0 || vlof.Len() <= int(result) {
 					return nil
 				}
 				var tmp = vlof.Index(int(result))
