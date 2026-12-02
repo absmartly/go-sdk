@@ -4,6 +4,7 @@ import (
 	"errors"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/absmartly/go-sdk/sdk/jsonexpr"
 	"github.com/absmartly/go-sdk/sdk/jsonexpr/eval"
@@ -174,4 +175,24 @@ func TestDeepEqualsArrayElementsAreDistinct(t *testing.T) {
 	assert(false, jsonexpr.EvaluateBooleanExpr(expr, map[string]interface{}{"h": nest(*lhs), "n": nest(*rhs)}), t)
 	var same = [2][3]interface{}{{"a", "b", "c"}, {"a", "b", "c"}}
 	assert(true, jsonexpr.EvaluateBooleanExpr(expr, map[string]interface{}{"h": nest(same), "n": nest(*lhs)}), t)
+}
+
+func TestSharedPointerChainsResolveOncePerComparison(t *testing.T) {
+	const n = 4000
+	var leaf = []interface{}{"x"}
+	var chain = pointerChain(n, leaf)
+	var a, b = make([]interface{}, n), make([]interface{}, n)
+	for i := range a {
+		a[i], b[i] = chain, leaf
+	}
+	var evaluator = eval.Evaluator{}
+	var lhs, rhs = reflect.ValueOf(a), reflect.ValueOf(b)
+	var start = time.Now()
+	assert(0, evaluator.Compare(lhs, rhs), t)
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Errorf("shared chain comparison took %v", elapsed)
+	}
+	if allocs := testing.AllocsPerRun(1, func() { evaluator.Compare(lhs, rhs) }); allocs > 1000 {
+		t.Errorf("shared chain comparison allocated %v times", allocs)
+	}
 }

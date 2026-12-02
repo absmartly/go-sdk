@@ -242,20 +242,38 @@ const maxDepth = 64
 // itself) gives the pointer at which the loop is found, so it is not taken
 // for nil.
 func unwrap(v reflect.Value) reflect.Value {
-	var followed map[uintptr]bool
+	return unwrapMemo(v, nil)
+}
+
+// unwrapMemo shares resolved pointer chains within one comparison. Entries
+// are installed while following a chain, so a cycle returns its pointer,
+// rather than being mistaken for nil.
+func unwrapMemo(v reflect.Value, memo *map[reflect.Value]reflect.Value) reflect.Value {
+	var path []reflect.Value
+	var local map[reflect.Value]reflect.Value
 	for depth := 0; v.IsValid() && (v.Kind() == reflect.Interface || v.Kind() == reflect.Ptr); depth++ {
 		if v.IsNil() {
-			return reflect.Value{}
+			v = reflect.Value{}
+			break
 		}
-		if v.Kind() == reflect.Ptr && depth >= maxDepth {
-			if followed == nil {
-				followed = map[uintptr]bool{}
-			} else if followed[v.Pointer()] {
-				return v
+		if v.Kind() == reflect.Ptr && (memo != nil || depth >= maxDepth) {
+			if memo == nil {
+				memo = &local
 			}
-			followed[v.Pointer()] = true
+			if *memo == nil {
+				*memo = make(map[reflect.Value]reflect.Value)
+			}
+			if resolved, ok := (*memo)[v]; ok {
+				v = resolved
+				break
+			}
+			(*memo)[v] = v
+			path = append(path, v)
 		}
 		v = v.Elem()
+	}
+	for _, pointer := range path {
+		(*memo)[pointer] = v
 	}
 	return v
 }
@@ -295,9 +313,10 @@ const (
 
 // comparison is the state of one deepEquals call.
 type comparison struct {
-	depth   int
-	steps   int
-	visited map[visit]bool
+	depth    int
+	steps    int
+	visited  map[visit]bool
+	resolved map[reflect.Value]reflect.Value
 }
 
 func (c *comparison) tracking() bool {
@@ -393,7 +412,7 @@ func deepEqualsAt(lhsSource reflect.Value, rhsSource reflect.Value, lhsAt uintpt
 			return true
 		}
 	}
-	var lhs, rhs = numberValue(unwrap(lhsSource)), numberValue(unwrap(rhsSource))
+	var lhs, rhs = numberValue(unwrapMemo(lhsSource, &c.resolved)), numberValue(unwrapMemo(rhsSource, &c.resolved))
 	if !lhs.IsValid() || !rhs.IsValid() {
 		return !lhs.IsValid() && !rhs.IsValid()
 	}
