@@ -263,8 +263,8 @@ func toFloat(v reflect.Value) (float64, bool) {
 	return 0, false
 }
 
-// visit is a pair of slices or maps being compared, as reflect.DeepEqual
-// records them.
+// visit is a pair of slices, maps or arrays being compared, as
+// reflect.DeepEqual records them.
 type visit struct {
 	lhs, rhs uintptr
 	length   int
@@ -295,10 +295,14 @@ func deepEquals(lhs reflect.Value, rhs reflect.Value) bool {
 // comparison decides the result, so it counts as equal: this ends cyclic
 // values and keeps shared ones linear.
 func seen(lhs reflect.Value, rhs reflect.Value, c *comparison) bool {
-	if (c.depth < trackDepth && c.steps < trackSteps) || lhs.Pointer() == 0 || rhs.Pointer() == 0 {
+	if c.depth < trackDepth && c.steps < trackSteps {
 		return false
 	}
-	var v = visit{lhs.Pointer(), rhs.Pointer(), lhs.Len(), lhs.Type()}
+	var l, r = address(lhs), address(rhs)
+	if l == 0 || r == 0 {
+		return false
+	}
+	var v = visit{l, r, lhs.Len(), lhs.Type()}
 	if c.visited == nil {
 		c.visited = map[visit]bool{}
 	} else if c.visited[v] {
@@ -306,6 +310,18 @@ func seen(lhs reflect.Value, rhs reflect.Value, c *comparison) bool {
 	}
 	c.visited[v] = true
 	return false
+}
+
+// address is where a slice's or map's data, or an addressable array, lives;
+// 0 for a value with no address (a nil slice or map, an array held by value).
+func address(v reflect.Value) uintptr {
+	if v.Kind() == reflect.Array {
+		if v.CanAddr() {
+			return v.UnsafeAddr()
+		}
+		return 0
+	}
+	return v.Pointer()
 }
 
 func deepEqualsVisited(lhs reflect.Value, rhs reflect.Value, c *comparison) bool {
@@ -331,7 +347,7 @@ func deepEqualsVisited(lhs reflect.Value, rhs reflect.Value, c *comparison) bool
 		if lhs.Len() != rhs.Len() {
 			return false
 		}
-		if lhs.Kind() == reflect.Slice && rhs.Kind() == reflect.Slice && seen(lhs, rhs, c) {
+		if lhs.Kind() == rhs.Kind() && seen(lhs, rhs, c) {
 			return true
 		}
 		for i := 0; i < lhs.Len(); i++ {

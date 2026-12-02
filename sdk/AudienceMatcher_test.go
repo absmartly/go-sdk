@@ -619,6 +619,28 @@ func selfList(width int) interface{} {
 	return list
 }
 
+// selfArray is a pointer to a two-element array whose elements are the
+// pointer itself.
+func selfArray() interface{} {
+	var array = &[2]interface{}{}
+	array[0], array[1] = array, array
+	return array
+}
+
+// sharedArray is n levels of a pointer to a 16-element array of the same
+// pointer one level down.
+func sharedArray(n int) interface{} {
+	var value interface{} = "leaf"
+	for i := 0; i < n; i++ {
+		var array = &[16]interface{}{}
+		for j := range array {
+			array[j] = value
+		}
+		value = array
+	}
+	return value
+}
+
 func TestMembershipOnDeepAndSharedAttributesMatches(t *testing.T) {
 	var selfMapA = map[string]interface{}{}
 	selfMapA["x"] = selfMapA
@@ -636,6 +658,9 @@ func TestMembershipOnDeepAndSharedAttributesMatches(t *testing.T) {
 		{"self-containing maps", []interface{}{selfMapA}, selfMapB, 1},
 		{"wide shared sublists", []interface{}{wideList(16, 12)}, wideList(16, 12), 1},
 		{"wide self-containing lists", []interface{}{selfList(16)}, selfList(16), 1},
+		{"self-containing array pointers", []interface{}{selfArray()}, selfArray(), 1},
+		{"shared array pointers", []interface{}{sharedArray(8)}, sharedArray(8), 1},
+		{"very deep equal lists", []interface{}{nestedList(100000, "x")}, nestedList(100000, "x"), 1},
 	}
 	for _, c := range cases {
 		for _, op := range []string{"in", "contains"} {
