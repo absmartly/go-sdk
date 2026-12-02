@@ -525,3 +525,18 @@ func TestMembershipOnNegativeListIndexServesControl(t *testing.T) {
 		assertAny(true, expectExposures(t, ctx, 1)[0].AudienceMismatch, t)
 	}
 }
+
+func TestNullOperatorArgumentsDoNotPanicReads(t *testing.T) {
+	for _, op := range []string{"in", "contains", "eq", "match", "and", "or"} {
+		var experiment = ruleExperiment("exp", "")
+		experiment.Split = []float64{0, 1, 0}
+		experiment.Audience = `{"filter":[{"` + op + `":null}]}`
+		var ctx, _ = newRuleContext(t, "production", withUnit(), experiment)
+		assertAny(1, treatment(t, ctx, "exp"), t)
+		var peek, err = ctx.PeekTreatment("exp")
+		assertAny(nil, err, t)
+		assertAny(1, peek, t)
+		_, err = ctx.GetVariableValue("missing.key", nil)
+		assertAny(nil, err, t)
+	}
+}

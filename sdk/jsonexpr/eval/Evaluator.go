@@ -169,6 +169,9 @@ func (e Evaluator) ExtractVar(path string) interface{} {
 
 	for i := 0; i < len(frags); i++ {
 		var tp = reflect.TypeOf(target)
+		if tp == nil {
+			return nil
+		}
 		var vlof = reflect.ValueOf(target)
 		var value interface{}
 		if tp.Kind() == reflect.Slice || tp.Kind() == reflect.Array {

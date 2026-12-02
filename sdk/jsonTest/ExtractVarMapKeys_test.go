@@ -2,8 +2,10 @@ package jsonTest
 
 import (
 	"errors"
+	"reflect"
 	"testing"
 
+	"github.com/absmartly/go-sdk/sdk/jsonexpr"
 	"github.com/absmartly/go-sdk/sdk/jsonexpr/eval"
 )
 
@@ -32,4 +34,12 @@ func TestExtractVarListIndexBounds(t *testing.T) {
 	assert("gamma", evaluator.ExtractVar("groups/1"), t)
 	assert(nil, evaluator.ExtractVar("groups/2"), t)
 	assert(nil, evaluator.ExtractVar("groups/-1"), t)
+}
+
+func TestNullArgumentsAndVarsEvaluateWithoutPanic(t *testing.T) {
+	for _, op := range []string{"in", "contains", "eq", "match", "and", "or"} {
+		assert(nil, eval.Evaluator{Operators: jsonexpr.Operators}.Evaluate(reflect.ValueOf(map[string]interface{}{op: nil})), t)
+	}
+	var expr = []interface{}{map[string]interface{}{"contains": []interface{}{map[string]interface{}{"var": "tags"}, map[string]interface{}{"value": "beta"}}}}
+	assert(false, jsonexpr.EvaluateBooleanExpr(expr, nil), t)
 }
