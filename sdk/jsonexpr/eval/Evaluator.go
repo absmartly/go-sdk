@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"unsafe"
 )
 
 type Evaluator struct {
@@ -266,9 +267,9 @@ func toFloat(v reflect.Value) (float64, bool) {
 // visit is a pair of slices, maps or arrays being compared, as
 // reflect.DeepEqual records them.
 type visit struct {
-	lhs, rhs uintptr
-	length   int
-	typ      reflect.Type
+	lhs, rhs         uintptr
+	length           int
+	lhsType, rhsType reflect.Type
 }
 
 // deepEquals records the pairs it compares once a comparison is trackDepth
@@ -294,15 +295,15 @@ func deepEquals(lhs reflect.Value, rhs reflect.Value) bool {
 // not. A pair compared again is either a cycle, or shared data whose first
 // comparison decides the result, so it counts as equal: this ends cyclic
 // values and keeps shared ones linear.
-func seen(lhs reflect.Value, rhs reflect.Value, c *comparison) bool {
+func seen(lhs, lhsBox, rhs, rhsBox reflect.Value, c *comparison) bool {
 	if c.depth < trackDepth && c.steps < trackSteps {
 		return false
 	}
-	var l, r = address(lhs), address(rhs)
+	var l, r = address(lhs, lhsBox), address(rhs, rhsBox)
 	if l == 0 || r == 0 {
 		return false
 	}
-	var v = visit{l, r, lhs.Len(), lhs.Type()}
+	var v = visit{l, r, lhs.Len(), lhs.Type(), rhs.Type()}
 	if c.visited == nil {
 		c.visited = map[visit]bool{}
 	} else if c.visited[v] {
@@ -312,24 +313,48 @@ func seen(lhs reflect.Value, rhs reflect.Value, c *comparison) bool {
 	return false
 }
 
-// address is where a slice's or map's data, or an addressable array, lives;
-// 0 for a value with no address (a nil slice or map, an array held by value).
-func address(v reflect.Value) uintptr {
-	if v.Kind() == reflect.Array {
-		if v.CanAddr() {
-			return v.UnsafeAddr()
-		}
-		return 0
+// address is where a slice's or map's data, or an array, lives; 0 for a nil
+// slice or map. An array held by value in an interface, box, has no address
+// of its own, so it is identified by the interface's data word, which every
+// copy of that interface value shares.
+func address(v reflect.Value, box reflect.Value) uintptr {
+	if v.Kind() != reflect.Array {
+		return v.Pointer()
 	}
-	return v.Pointer()
+	if v.CanAddr() {
+		return v.UnsafeAddr()
+	}
+	if box.IsValid() && box.Kind() == reflect.Interface && box.NumMethod() == 0 {
+		var boxed = box.Interface()
+		return uintptr((*[2]unsafe.Pointer)(unsafe.Pointer(&boxed))[1])
+	}
+	return 0
+}
+
+// unwrapBoxed is unwrap, also returning the last interface it went through,
+// which holds the result when the result is not addressable.
+func unwrapBoxed(v reflect.Value) (reflect.Value, reflect.Value) {
+	var box reflect.Value
+	for depth := 0; v.IsValid() && (v.Kind() == reflect.Interface || v.Kind() == reflect.Ptr); depth++ {
+		if v.IsNil() || depth == maxDepth {
+			return reflect.Value{}, box
+		}
+		if v.Kind() == reflect.Interface {
+			box = v
+		}
+		v = v.Elem()
+	}
+	return v, box
 }
 
 func deepEqualsVisited(lhs reflect.Value, rhs reflect.Value, c *comparison) bool {
 	c.depth++
 	c.steps++
 	defer func() { c.depth-- }()
-	lhs = numberValue(unwrap(lhs))
-	rhs = numberValue(unwrap(rhs))
+	var lhsBox, rhsBox reflect.Value
+	lhs, lhsBox = unwrapBoxed(lhs)
+	rhs, rhsBox = unwrapBoxed(rhs)
+	lhs, rhs = numberValue(lhs), numberValue(rhs)
 	if !lhs.IsValid() || !rhs.IsValid() {
 		return !lhs.IsValid() && !rhs.IsValid()
 	}
@@ -347,7 +372,7 @@ func deepEqualsVisited(lhs reflect.Value, rhs reflect.Value, c *comparison) bool
 		if lhs.Len() != rhs.Len() {
 			return false
 		}
-		if lhs.Kind() == rhs.Kind() && seen(lhs, rhs, c) {
+		if seen(lhs, lhsBox, rhs, rhsBox, c) {
 			return true
 		}
 		for i := 0; i < lhs.Len(); i++ {
@@ -360,7 +385,7 @@ func deepEqualsVisited(lhs reflect.Value, rhs reflect.Value, c *comparison) bool
 		if rhs.Kind() != reflect.Map || lhs.Len() != rhs.Len() {
 			return false
 		}
-		if seen(lhs, rhs, c) {
+		if seen(lhs, lhsBox, rhs, rhsBox, c) {
 			return true
 		}
 		iter := lhs.MapRange()

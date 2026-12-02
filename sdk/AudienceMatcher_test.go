@@ -641,6 +641,35 @@ func sharedArray(n int) interface{} {
 	return value
 }
 
+// sharedValueArray is n levels of a 16-element array, held by value, of the
+// same array one level down.
+func sharedValueArray(n int) interface{} {
+	var value interface{} = "leaf"
+	for i := 0; i < n; i++ {
+		var array [16]interface{}
+		for j := range array {
+			array[j] = value
+		}
+		value = array
+	}
+	return value
+}
+
+// sameAddressPair is a long list ending in two arrays of different types that
+// start at the same address: a pointer to a nested array and to its first
+// element. With left, both entries are the outer pointer.
+func sameAddressPair(left bool) interface{} {
+	var outer = &[1][1]interface{}{{"x"}}
+	var list = make([]interface{}, 0, 302)
+	for i := 0; i < 300; i++ {
+		list = append(list, float64(i))
+	}
+	if left {
+		return append(list, outer, outer)
+	}
+	return append(list, outer, &outer[0])
+}
+
 func TestMembershipOnDeepAndSharedAttributesMatches(t *testing.T) {
 	var selfMapA = map[string]interface{}{}
 	selfMapA["x"] = selfMapA
@@ -661,6 +690,9 @@ func TestMembershipOnDeepAndSharedAttributesMatches(t *testing.T) {
 		{"self-containing array pointers", []interface{}{selfArray()}, selfArray(), 1},
 		{"shared array pointers", []interface{}{sharedArray(8)}, sharedArray(8), 1},
 		{"very deep equal lists", []interface{}{nestedList(100000, "x")}, nestedList(100000, "x"), 1},
+		{"shared value arrays", []interface{}{sharedValueArray(12)}, sharedValueArray(12), 1},
+		{"lists of shared array pointers", []interface{}{wideList(16, 12)}, sharedArray(12), 1},
+		{"different types at one address", []interface{}{sameAddressPair(true)}, sameAddressPair(false), 0},
 	}
 	for _, c := range cases {
 		for _, op := range []string{"in", "contains"} {

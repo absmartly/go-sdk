@@ -90,3 +90,31 @@ func TestShallowListComparisonRecordsNoPairs(t *testing.T) {
 		t.Errorf("comparing shallow lists allocated %v times", allocs)
 	}
 }
+
+// Arrays held by value are compared element by element even when they are
+// boxed apart, deep enough that compared pairs are recorded.
+func TestDeepEqualsBoxedArrays(t *testing.T) {
+	var nest = func(v interface{}) interface{} {
+		for i := 0; i < 10; i++ {
+			v = []interface{}{v}
+		}
+		return v
+	}
+	var expr = []interface{}{map[string]interface{}{"eq": []interface{}{map[string]interface{}{"var": "h"}, map[string]interface{}{"var": "n"}}}}
+	var cases = []struct {
+		h, n interface{}
+		want bool
+	}{
+		{[2]interface{}{"a", "b"}, [2]interface{}{"a", "b"}, true},
+		{[2]interface{}{"a", "b"}, [2]interface{}{"a", "c"}, false},
+		{[]interface{}{[2]interface{}{"a", "b"}, [2]interface{}{"a", "b"}}, []interface{}{[2]interface{}{"a", "b"}, [2]interface{}{"a", "c"}}, false},
+		{[0]interface{}{}, [0]interface{}{}, true},
+		{[]interface{}{[0]int{}, [1]int{1}}, []interface{}{[0]int{}, [1]int{2}}, false},
+	}
+	for i, c := range cases {
+		assert(c.want, jsonexpr.EvaluateBooleanExpr(expr, map[string]interface{}{"h": nest(c.h), "n": nest(c.n)}), t)
+		if t.Failed() {
+			t.Fatalf("case %d", i)
+		}
+	}
+}
