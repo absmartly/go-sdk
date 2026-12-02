@@ -118,3 +118,60 @@ func TestDeepEqualsBoxedArrays(t *testing.T) {
 		}
 	}
 }
+
+// pointerChain is value behind n pointers to interfaces.
+func pointerChain(n int, value interface{}) interface{} {
+	for i := 0; i < n; i++ {
+		var held = value
+		value = &held
+	}
+	return value
+}
+
+// A pointer chain longer than the depth from which loops are checked still
+// resolves to its value.
+func TestDeepEqualsLongPointerChains(t *testing.T) {
+	var expr = []interface{}{map[string]interface{}{"eq": []interface{}{map[string]interface{}{"var": "h"}, map[string]interface{}{"var": "n"}}}}
+	var cases = []struct {
+		h, n interface{}
+		want bool
+	}{
+		{[]interface{}{pointerChain(100, "x")}, []interface{}{nil}, false},
+		{[]interface{}{pointerChain(100, "x")}, []interface{}{pointerChain(100, "y")}, false},
+		{[]interface{}{pointerChain(100, "x")}, []interface{}{pointerChain(100, "x")}, true},
+		{[]interface{}{pointerChain(100, "x")}, []interface{}{"x"}, true},
+	}
+	for i, c := range cases {
+		if got := jsonexpr.EvaluateBooleanExpr(expr, map[string]interface{}{"h": c.h, "n": c.n}); got != c.want {
+			t.Errorf("case %d: %v, want %v", i, got, c.want)
+		}
+	}
+}
+
+type selfLoop *selfLoop
+
+// A pointer to itself is not nil.
+func TestDeepEqualsSelfPointerIsNotNil(t *testing.T) {
+	var loop selfLoop
+	loop = &loop
+	var expr = []interface{}{map[string]interface{}{"eq": []interface{}{map[string]interface{}{"var": "h"}, map[string]interface{}{"var": "n"}}}}
+	assert(false, jsonexpr.EvaluateBooleanExpr(expr, map[string]interface{}{"h": []interface{}{loop}, "n": []interface{}{nil}}), t)
+	assert(true, jsonexpr.EvaluateBooleanExpr(expr, map[string]interface{}{"h": []interface{}{loop}, "n": []interface{}{loop}}), t)
+}
+
+// Elements of one array are recorded at their own addresses: the second
+// element of an array is not taken for its first.
+func TestDeepEqualsArrayElementsAreDistinct(t *testing.T) {
+	var nest = func(v interface{}) interface{} {
+		for i := 0; i < 10; i++ {
+			v = []interface{}{v}
+		}
+		return v
+	}
+	var lhs = &[2][3]interface{}{{"a", "b", "c"}, {"a", "b", "c"}}
+	var rhs = &[2][3]interface{}{{"a", "b", "c"}, {"a", "b", "d"}}
+	var expr = []interface{}{map[string]interface{}{"eq": []interface{}{map[string]interface{}{"var": "h"}, map[string]interface{}{"var": "n"}}}}
+	assert(false, jsonexpr.EvaluateBooleanExpr(expr, map[string]interface{}{"h": nest(*lhs), "n": nest(*rhs)}), t)
+	var same = [2][3]interface{}{{"a", "b", "c"}, {"a", "b", "c"}}
+	assert(true, jsonexpr.EvaluateBooleanExpr(expr, map[string]interface{}{"h": nest(same), "n": nest(*lhs)}), t)
+}

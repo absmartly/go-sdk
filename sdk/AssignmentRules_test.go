@@ -138,6 +138,22 @@ func TestRules_ConditionsUseAttributesAndSystemAttributes(t *testing.T) {
 	assertAny(1, treatment(t, ctx, "exp"), t)
 }
 
+func TestRules_ConditionsUseContainsLikeIn(t *testing.T) {
+	for _, op := range []string{"in", "contains"} {
+		var rules = rulesJSON(`{"type":"assign","variant":2,"conditions":{"` + op + `":[{"var":"tags"},{"value":"beta"}]}}`)
+		var ctx, _ = newRuleContext(t, "production", withUnit(), ruleExperiment("exp", rules))
+
+		assertAny(nil, ctx.SetAttribute("tags", []string{"alpha"}), t)
+		assertAny(0, treatment(t, ctx, "exp"), t)
+		assertAny(false, expectExposures(t, ctx, 1)[0].RuleOverride, t)
+
+		ctx, _ = newRuleContext(t, "production", withUnit(), ruleExperiment("exp", rules))
+		assertAny(nil, ctx.SetAttribute("tags", []string{"alpha", "beta"}), t)
+		assertAny(2, treatment(t, ctx, "exp"), t)
+		assertAny(true, expectExposures(t, ctx, 1)[0].RuleOverride, t)
+	}
+}
+
 func TestRules_EnvironmentScoping(t *testing.T) {
 	var rules = rulesJSON(`{"type":"assign","variant":1,"environments":["staging"]}`, `{"type":"assign","variant":2,"environments":["production"]}`)
 	for _, tc := range []struct {

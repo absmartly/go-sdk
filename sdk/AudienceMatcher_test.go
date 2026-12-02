@@ -697,6 +697,21 @@ func pairArray(n int) interface{} {
 	return value
 }
 
+// staggeredB and staggeredD nest shared arrays so that, at every other level,
+// one side is an array reached by indexing another array, with no interface
+// of its own.
+func staggeredB(value interface{}) interface{} {
+	return [2]interface{}{value, value}
+}
+
+func staggeredD(n int, value interface{}) interface{} {
+	for i := 0; i < n; i++ {
+		var b = [2]interface{}{value, value}
+		value = [2][2]interface{}{b, b}
+	}
+	return value
+}
+
 type stringerArray [16]fmt.Stringer
 
 func (stringerArray) String() string { return "array" }
@@ -761,6 +776,7 @@ func TestMembershipOnDeepAndSharedAttributesMatches(t *testing.T) {
 		{"shared value arrays behind an interface with methods", []interface{}{sharedStringerArray(12)}, sharedStringerArray(12), 1},
 		{"pointer-shaped value array and its pointee", []interface{}{pointerShapedPair(true)}, pointerShapedPair(false), 0},
 		{"shared two-element value arrays", []interface{}{pairArray(30)}, pairArray(30), 1},
+		{"shared arrays boxed at alternating levels", []interface{}{staggeredB(staggeredD(13, "leaf"))}, staggeredD(13, staggeredB("leaf")), 1},
 	}
 	for _, c := range cases {
 		for _, op := range []string{"in", "contains"} {
