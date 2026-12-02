@@ -596,6 +596,29 @@ func sharedList(n int) interface{} {
 	return value
 }
 
+// wideList is n levels of a list of width copies of the same list one level
+// down.
+func wideList(width int, n int) interface{} {
+	var value interface{} = "leaf"
+	for i := 0; i < n; i++ {
+		var level = make([]interface{}, width)
+		for j := range level {
+			level[j] = value
+		}
+		value = level
+	}
+	return value
+}
+
+// selfList is a list of width elements, each the list itself.
+func selfList(width int) interface{} {
+	var list = make([]interface{}, width)
+	for j := range list {
+		list[j] = list
+	}
+	return list
+}
+
 func TestMembershipOnDeepAndSharedAttributesMatches(t *testing.T) {
 	var selfMapA = map[string]interface{}{}
 	selfMapA["x"] = selfMapA
@@ -611,6 +634,8 @@ func TestMembershipOnDeepAndSharedAttributesMatches(t *testing.T) {
 		{"deep different lists", []interface{}{nestedList(70, "x")}, nestedList(70, "y"), 0},
 		{"shared sublists", []interface{}{sharedList(40)}, sharedList(40), 1},
 		{"self-containing maps", []interface{}{selfMapA}, selfMapB, 1},
+		{"wide shared sublists", []interface{}{wideList(16, 12)}, wideList(16, 12), 1},
+		{"wide self-containing lists", []interface{}{selfList(16)}, selfList(16), 1},
 	}
 	for _, c := range cases {
 		for _, op := range []string{"in", "contains"} {

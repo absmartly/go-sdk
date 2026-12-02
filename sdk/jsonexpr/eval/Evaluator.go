@@ -271,14 +271,18 @@ type visit struct {
 	typ      reflect.Type
 }
 
-// trackDepth is the nesting depth from which deepEquals records the pairs it
-// compares. Shallower comparisons, all ordinary audience values, record
-// nothing and so allocate nothing.
-const trackDepth = 8
+// deepEquals records the pairs it compares once a comparison is trackDepth
+// deep or has taken trackSteps steps. Smaller comparisons, all ordinary
+// audience values, record nothing and so allocate nothing.
+const (
+	trackDepth = 8
+	trackSteps = 256
+)
 
 // comparison is the state of one deepEquals call.
 type comparison struct {
 	depth   int
+	steps   int
 	visited map[visit]bool
 }
 
@@ -291,7 +295,7 @@ func deepEquals(lhs reflect.Value, rhs reflect.Value) bool {
 // comparison decides the result, so it counts as equal: this ends cyclic
 // values and keeps shared ones linear.
 func seen(lhs reflect.Value, rhs reflect.Value, c *comparison) bool {
-	if c.depth < trackDepth || lhs.Pointer() == 0 || rhs.Pointer() == 0 {
+	if (c.depth < trackDepth && c.steps < trackSteps) || lhs.Pointer() == 0 || rhs.Pointer() == 0 {
 		return false
 	}
 	var v = visit{lhs.Pointer(), rhs.Pointer(), lhs.Len(), lhs.Type()}
@@ -306,6 +310,7 @@ func seen(lhs reflect.Value, rhs reflect.Value, c *comparison) bool {
 
 func deepEqualsVisited(lhs reflect.Value, rhs reflect.Value, c *comparison) bool {
 	c.depth++
+	c.steps++
 	defer func() { c.depth-- }()
 	lhs = numberValue(unwrap(lhs))
 	rhs = numberValue(unwrap(rhs))
