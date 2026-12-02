@@ -182,9 +182,18 @@ func (e Evaluator) ExtractVar(path string) interface{} {
 				}
 			}
 		} else if tp.Kind() == reflect.Map {
-			var tmp = vlof.MapIndex(reflect.ValueOf(frags[i]))
-			if tmp.IsValid() && !tmp.IsZero() {
-				value = tmp.Interface()
+			// A path segment is a string: MapIndex panics on a map whose keys
+			// cannot hold one, so such a map has no value at that path.
+			var keyType = tp.Key()
+			if keyType.Kind() == reflect.String || reflect.TypeOf("").AssignableTo(keyType) {
+				var key = reflect.ValueOf(frags[i])
+				if keyType.Kind() == reflect.String {
+					key = key.Convert(keyType)
+				}
+				var tmp = vlof.MapIndex(key)
+				if tmp.IsValid() && !tmp.IsZero() {
+					value = tmp.Interface()
+				}
 			}
 		}
 

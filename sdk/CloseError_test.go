@@ -257,32 +257,37 @@ func TestCloseWithErrorReturnsLatestImmediateFailure(t *testing.T) {
 	assertAny(int32(3), atomic.LoadInt32(&publisher.calls), t)
 }
 
+// Each order fails the two publishes in flight in a different sequence, so the
+// error returned is the first to fail, not the first registered.
+var failureOrders = [][2]int{{0, 1}, {1, 0}}
+
 func TestCloseReturnsFirstObservedFailureOfPublishesInFlight(t *testing.T) {
-	var first = errors.New("first publish failed")
-	var second = errors.New("second publish failed")
-	var publisher = &heldPublisher{}
-	var ctx = createHeldPublisherContext(t, publisher, nil)
+	for _, order := range failureOrders {
+		var errs = [2]error{errors.New("call 0 failed"), errors.New("call 1 failed")}
+		var publisher = &heldPublisher{}
+		var ctx = createHeldPublisherContext(t, publisher, nil)
 
-	assertAny(nil, ctx.Track("goal1", nil), t)
-	_, err := ctx.PublishAsync()
-	assertAny(nil, err, t)
-	assertAny(nil, ctx.Track("goal2", nil), t)
-	_, err = ctx.PublishAsync()
-	assertAny(nil, err, t)
+		assertAny(nil, ctx.Track("goal1", nil), t)
+		_, err := ctx.PublishAsync()
+		assertAny(nil, err, t)
+		assertAny(nil, ctx.Track("goal2", nil), t)
+		_, err = ctx.PublishAsync()
+		assertAny(nil, err, t)
 
-	closing, err := ctx.CloseAsync()
-	assertAny(nil, err, t)
-	assertAny(2, publisher.calls(), t)
-	publisher.settle(t, 0, first)
-	if closing.Ready() {
-		t.Fatal("close settled before every publish in flight")
+		closing, err := ctx.CloseAsync()
+		assertAny(nil, err, t)
+		assertAny(2, publisher.calls(), t)
+		publisher.settle(t, order[0], errs[order[0]])
+		if closing.Ready() {
+			t.Fatalf("order %v: close settled before every publish in flight", order)
+		}
+		publisher.settle(t, order[1], errs[order[1]])
+		if got := getWithTimeout(t, closing); !errors.Is(got, errs[order[0]]) {
+			t.Fatalf("order %v: CloseAsync future settled with %v, want %v", order, got, errs[order[0]])
+		}
+		assertAny(false, ctx.IsClosed(), t)
+		assertAny(int32(2), ctx.GetPendingCount(), t)
 	}
-	publisher.settle(t, 1, second)
-	if got := getWithTimeout(t, closing); !errors.Is(got, first) {
-		t.Fatalf("CloseAsync future settled with %v, want %v", got, first)
-	}
-	assertAny(false, ctx.IsClosed(), t)
-	assertAny(int32(2), ctx.GetPendingCount(), t)
 }
 
 // scriptedPublisher holds the calls listed in held and fails every other
@@ -381,30 +386,31 @@ func TestCloseReturnsErrorOfBatchPutBackAfterItsOwnPublish(t *testing.T) {
 }
 
 func TestCloseWithSuccessfulOwnPublishReturnsFirstObservedFailure(t *testing.T) {
-	var first = errors.New("first publish failed")
-	var second = errors.New("second publish failed")
-	var publisher = &heldPublisher{}
-	var ctx = createHeldPublisherContext(t, publisher, nil)
+	for _, order := range failureOrders {
+		var errs = [2]error{errors.New("call 0 failed"), errors.New("call 1 failed")}
+		var publisher = &heldPublisher{}
+		var ctx = createHeldPublisherContext(t, publisher, nil)
 
-	assertAny(nil, ctx.Track("goal1", nil), t)
-	_, err := ctx.PublishAsync()
-	assertAny(nil, err, t)
-	assertAny(nil, ctx.Track("goal2", nil), t)
-	_, err = ctx.PublishAsync()
-	assertAny(nil, err, t)
-	assertAny(nil, ctx.Track("goal3", nil), t)
+		assertAny(nil, ctx.Track("goal1", nil), t)
+		_, err := ctx.PublishAsync()
+		assertAny(nil, err, t)
+		assertAny(nil, ctx.Track("goal2", nil), t)
+		_, err = ctx.PublishAsync()
+		assertAny(nil, err, t)
+		assertAny(nil, ctx.Track("goal3", nil), t)
 
-	closing, err := ctx.CloseAsync()
-	assertAny(nil, err, t)
-	assertAny(3, publisher.calls(), t)
-	publisher.settle(t, 2, nil)
-	publisher.settle(t, 0, first)
-	publisher.settle(t, 1, second)
-	if got := getWithTimeout(t, closing); !errors.Is(got, first) {
-		t.Fatalf("CloseAsync future settled with %v, want %v", got, first)
+		closing, err := ctx.CloseAsync()
+		assertAny(nil, err, t)
+		assertAny(3, publisher.calls(), t)
+		publisher.settle(t, 2, nil)
+		publisher.settle(t, order[0], errs[order[0]])
+		publisher.settle(t, order[1], errs[order[1]])
+		if got := getWithTimeout(t, closing); !errors.Is(got, errs[order[0]]) {
+			t.Fatalf("order %v: CloseAsync future settled with %v, want %v", order, got, errs[order[0]])
+		}
+		assertAny(false, ctx.IsClosed(), t)
+		assertAny(int32(2), ctx.GetPendingCount(), t)
 	}
-	assertAny(false, ctx.IsClosed(), t)
-	assertAny(int32(2), ctx.GetPendingCount(), t)
 }
 
 // A failed publish of a context whose Clock_ was replaced requeues its batch

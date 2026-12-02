@@ -77,7 +77,6 @@ func TestContainsIsAnAliasOfIn(t *testing.T) {
 	}
 }
 
-// Audiences use contains the way they use in, through EvaluateBooleanExpr.
 func TestContainsInBooleanExpressions(t *testing.T) {
 	for _, op := range []string{"in", "contains"} {
 		var langEn = []interface{}{map[string]interface{}{op: []interface{}{
@@ -92,7 +91,6 @@ func TestContainsInBooleanExpressions(t *testing.T) {
 	}
 }
 
-// A map whose keys are not strings never holds the needle as a key.
 func TestMembershipOnIncompatibleMapKeys(t *testing.T) {
 	for _, op := range []string{"in", "contains"} {
 		assert(false, evaluateBinary(op, map[int]string{1: "beta"}, "beta"), t)
@@ -103,7 +101,6 @@ func TestMembershipOnIncompatibleMapKeys(t *testing.T) {
 
 type tagKey string
 
-// A map keyed by a named string type looks the needle up as that type.
 func TestMembershipOnNamedStringMapKeys(t *testing.T) {
 	for _, op := range []string{"in", "contains"} {
 		assert(true, evaluateBinary(op, map[tagKey]int{"beta": 1}, "beta"), t)
@@ -120,8 +117,6 @@ func TestMembershipOnInterfaceMapKeys(t *testing.T) {
 	}
 }
 
-// A needle with no string form is never a key, and a map keyed by an
-// interface a string does not implement never holds one.
 func TestMembershipOnMapsWithUnusableNeedlesOrKeys(t *testing.T) {
 	for _, op := range []string{"in", "contains"} {
 		assert(false, evaluateBinary(op, map[string]int{"beta": 1}, []interface{}{"beta"}), t)
