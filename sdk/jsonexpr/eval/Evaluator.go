@@ -313,10 +313,11 @@ const (
 
 // comparison is the state of one deepEquals call.
 type comparison struct {
-	depth    int
-	steps    int
-	visited  map[visit]bool
-	resolved map[reflect.Value]reflect.Value
+	depth     int
+	steps     int
+	visited   map[visit]bool
+	resolved  map[reflect.Value]reflect.Value
+	addresses map[reflect.Value]uintptr
 }
 
 func (c *comparison) tracking() bool {
@@ -352,7 +353,7 @@ func deepEquals(lhs reflect.Value, rhs reflect.Value) bool {
 // data word, which every copy of that interface value shares. The word points
 // to the array when the array is larger than a pointer; a smaller one may be
 // stored in the word itself, so it gets no address that way.
-func address(v reflect.Value, source reflect.Value, at uintptr) uintptr {
+func address(v reflect.Value, source reflect.Value, at uintptr, memo *map[reflect.Value]uintptr) uintptr {
 	if v.Kind() != reflect.Array {
 		return v.Pointer()
 	}
@@ -361,6 +362,12 @@ func address(v reflect.Value, source reflect.Value, at uintptr) uintptr {
 	}
 	if source.Kind() == reflect.Array {
 		return at
+	}
+	var start = firstPointer(source)
+	if memo != nil && start.IsValid() {
+		if address, ok := (*memo)[start]; ok {
+			return address
+		}
 	}
 	var box reflect.Value
 	for source.Kind() == reflect.Interface || source.Kind() == reflect.Ptr {
@@ -374,7 +381,14 @@ func address(v reflect.Value, source reflect.Value, at uintptr) uintptr {
 	}
 	if box.IsValid() && box.CanInterface() && v.Type().Size() > unsafe.Sizeof(uintptr(0)) {
 		var boxed = box.Interface()
-		return uintptr((*[2]unsafe.Pointer)(unsafe.Pointer(&boxed))[1])
+		var result = uintptr((*[2]unsafe.Pointer)(unsafe.Pointer(&boxed))[1])
+		if memo != nil && start.IsValid() {
+			if *memo == nil {
+				*memo = make(map[reflect.Value]uintptr)
+			}
+			(*memo)[start] = result
+		}
+		return result
 	}
 	return 0
 }
@@ -432,7 +446,7 @@ func deepEqualsAt(lhsSource reflect.Value, rhsSource reflect.Value, lhsAt uintpt
 		}
 		var l, r uintptr
 		if tracking {
-			l, r = address(lhs, lhsSource, lhsAt), address(rhs, rhsSource, rhsAt)
+			l, r = address(lhs, lhsSource, lhsAt, &c.addresses), address(rhs, rhsSource, rhsAt, &c.addresses)
 			if c.seen(visit{l, r, lhs.Len(), lhs.Type(), rhs.Type()}) {
 				return true
 			}
