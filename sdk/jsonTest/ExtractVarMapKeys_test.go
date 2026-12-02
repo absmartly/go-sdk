@@ -179,21 +179,33 @@ func TestDeepEqualsArrayElementsAreDistinct(t *testing.T) {
 
 func TestSharedPointerChainsResolveOncePerComparison(t *testing.T) {
 	const n = 16000
-	for _, leaf := range []interface{}{[]interface{}{"x"}, [2]interface{}{"x", "y"}} {
-		var chain = pointerChain(n, leaf)
-		var a, b = make([]interface{}, n), make([]interface{}, n)
-		for i := range a {
-			a[i], b[i] = chain, leaf
+	for _, leaf := range []interface{}{[]interface{}{"x"}, [2]interface{}{"x", "y"}, [8]byte{1}} {
+		var links = make([]interface{}, n+1)
+		links[0] = leaf
+		for i := 1; i <= n; i++ {
+			var held = links[i-1]
+			links[i] = &held
 		}
-		var evaluator = eval.Evaluator{}
-		var lhs, rhs = reflect.ValueOf(a), reflect.ValueOf(b)
-		var start = time.Now()
-		assert(0, evaluator.Compare(lhs, rhs), t)
-		if elapsed := time.Since(start); elapsed > time.Second {
-			t.Errorf("%T shared chain comparison took %v", leaf, elapsed)
-		}
-		if allocs := testing.AllocsPerRun(1, func() { evaluator.Compare(lhs, rhs) }); allocs > 1000 {
-			t.Errorf("%T shared chain comparison allocated %v times", leaf, allocs)
+		for _, differentLinks := range []bool{false, true} {
+			var a, b = make([]interface{}, n), make([]interface{}, n)
+			for i := range a {
+				a[i], b[i] = links[n], leaf
+				if differentLinks {
+					a[i] = links[i+1]
+				}
+			}
+			var evaluator = eval.Evaluator{}
+			var lhs, rhs = reflect.ValueOf(a), reflect.ValueOf(b)
+			var start = time.Now()
+			assert(0, evaluator.Compare(lhs, rhs), t)
+			if elapsed := time.Since(start); elapsed > time.Second {
+				t.Errorf("%T shared chain comparison with different links=%v took %v", leaf, differentLinks, elapsed)
+			}
+			// Each distinct starting link is recorded once; quadratic work would be
+			// about n*n/2 steps.
+			if allocs := testing.AllocsPerRun(1, func() { evaluator.Compare(lhs, rhs) }); allocs > 4*n {
+				t.Errorf("%T shared chain comparison with different links=%v allocated %v times", leaf, differentLinks, allocs)
+			}
 		}
 	}
 }

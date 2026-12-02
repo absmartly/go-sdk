@@ -363,14 +363,18 @@ func address(v reflect.Value, source reflect.Value, at uintptr, memo *map[reflec
 	if source.Kind() == reflect.Array {
 		return at
 	}
-	var start = firstPointer(source)
-	if memo != nil && start.IsValid() {
-		if address, ok := (*memo)[start]; ok {
-			return address
-		}
-	}
+	var path []reflect.Value
 	var box reflect.Value
 	for source.Kind() == reflect.Interface || source.Kind() == reflect.Ptr {
+		if source.Kind() == reflect.Ptr && memo != nil {
+			if address, ok := (*memo)[source]; ok {
+				for _, pointer := range path {
+					(*memo)[pointer] = address
+				}
+				return address
+			}
+			path = append(path, source)
+		}
 		if source.Kind() == reflect.Interface {
 			box = source
 		}
@@ -379,18 +383,20 @@ func address(v reflect.Value, source reflect.Value, at uintptr, memo *map[reflec
 			break
 		}
 	}
+	var result uintptr
 	if box.IsValid() && box.CanInterface() && v.Type().Size() > unsafe.Sizeof(uintptr(0)) {
 		var boxed = box.Interface()
-		var result = uintptr((*[2]unsafe.Pointer)(unsafe.Pointer(&boxed))[1])
-		if memo != nil && start.IsValid() {
-			if *memo == nil {
-				*memo = make(map[reflect.Value]uintptr)
-			}
-			(*memo)[start] = result
-		}
-		return result
+		result = uintptr((*[2]unsafe.Pointer)(unsafe.Pointer(&boxed))[1])
 	}
-	return 0
+	if memo != nil && len(path) > 0 {
+		if *memo == nil {
+			*memo = make(map[reflect.Value]uintptr)
+		}
+		for _, pointer := range path {
+			(*memo)[pointer] = result
+		}
+	}
+	return result
 }
 
 // firstPointer is the first non-nil pointer unwrap follows from v, or the
