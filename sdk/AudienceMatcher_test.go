@@ -2,6 +2,7 @@ package sdk
 
 import (
 	"testing"
+	"time"
 )
 
 func TestAudienceMatcher_EvaluateNullOnEmpty(t *testing.T) {
@@ -536,7 +537,43 @@ func TestNullOperatorArgumentsDoNotPanicReads(t *testing.T) {
 		var peek, err = ctx.PeekTreatment("exp")
 		assertAny(nil, err, t)
 		assertAny(1, peek, t)
-		_, err = ctx.GetVariableValue("missing.key", nil)
-		assertAny(nil, err, t)
+		var value, verr = ctx.GetVariableValue("color", nil)
+		assertAny(nil, verr, t)
+		assertAny("green", value, t)
+	}
+}
+
+type selfPointer *selfPointer
+
+func TestMembershipOnCyclicAttributesReturns(t *testing.T) {
+	var cyclic = []interface{}{nil}
+	cyclic[0] = cyclic
+	var other = []interface{}{nil}
+	other[0] = other
+	var pointer selfPointer
+	pointer = &pointer
+	for _, attrs := range []map[string]interface{}{{"a": cyclic, "b": other}, {"a": []interface{}{pointer}, "b": pointer}} {
+		for _, op := range []string{"in", "contains"} {
+			var experiment = ruleExperiment("exp", "")
+			experiment.Split = []float64{0, 1, 0}
+			experiment.Audience = `{"filter":[{"` + op + `":[{"var":"a"},{"var":"b"}]}]}`
+			var ctx, _ = newRuleContext(t, "production", withUnit(), experiment)
+			for name, value := range attrs {
+				assertAny(nil, ctx.SetAttribute(name, value), t)
+			}
+			var done = make(chan struct{})
+			go func() {
+				defer close(done)
+				assertAny(1, treatment(t, ctx, "exp"), t)
+				var value, err = ctx.GetVariableValue("color", nil)
+				assertAny(nil, err, t)
+				assertAny("green", value, t)
+			}()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s on a cyclic attribute did not return", op)
+			}
+		}
 	}
 }

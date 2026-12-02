@@ -232,9 +232,14 @@ func numberValue(x reflect.Value) reflect.Value {
 	return x
 }
 
+// maxDepth bounds how far unwrap and deepEquals follow a value, so a value
+// that contains itself (a cyclic slice, a pointer to itself) ends instead of
+// overflowing the stack or looping forever. JSON nests far less deeply.
+const maxDepth = 64
+
 func unwrap(v reflect.Value) reflect.Value {
-	for v.IsValid() && (v.Kind() == reflect.Interface || v.Kind() == reflect.Ptr) {
-		if v.IsNil() {
+	for depth := 0; v.IsValid() && (v.Kind() == reflect.Interface || v.Kind() == reflect.Ptr); depth++ {
+		if v.IsNil() || depth == maxDepth {
 			return reflect.Value{}
 		}
 		v = v.Elem()
@@ -260,6 +265,13 @@ func toFloat(v reflect.Value) (float64, bool) {
 }
 
 func deepEquals(lhs reflect.Value, rhs reflect.Value) bool {
+	return deepEqualsAt(lhs, rhs, 0)
+}
+
+func deepEqualsAt(lhs reflect.Value, rhs reflect.Value, depth int) bool {
+	if depth == maxDepth {
+		return false
+	}
 	lhs = numberValue(unwrap(lhs))
 	rhs = numberValue(unwrap(rhs))
 	if !lhs.IsValid() || !rhs.IsValid() {
@@ -280,7 +292,7 @@ func deepEquals(lhs reflect.Value, rhs reflect.Value) bool {
 			return false
 		}
 		for i := 0; i < lhs.Len(); i++ {
-			if !deepEquals(lhs.Index(i), rhs.Index(i)) {
+			if !deepEqualsAt(lhs.Index(i), rhs.Index(i), depth+1) {
 				return false
 			}
 		}
@@ -296,7 +308,7 @@ func deepEquals(lhs reflect.Value, rhs reflect.Value) bool {
 				return false
 			}
 			rv := rhs.MapIndex(key)
-			if !rv.IsValid() || !deepEquals(iter.Value(), rv) {
+			if !rv.IsValid() || !deepEqualsAt(iter.Value(), rv, depth+1) {
 				return false
 			}
 		}
