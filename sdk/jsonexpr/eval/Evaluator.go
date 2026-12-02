@@ -303,7 +303,11 @@ func seen(lhs, lhsBox, rhs, rhsBox reflect.Value, c *comparison) bool {
 	if l == 0 || r == 0 {
 		return false
 	}
-	var v = visit{l, r, lhs.Len(), lhs.Type(), rhs.Type()}
+	var length int
+	if lhs.Kind() != reflect.Ptr {
+		length = lhs.Len()
+	}
+	var v = visit{l, r, length, lhs.Type(), rhs.Type()}
 	if c.visited == nil {
 		c.visited = map[visit]bool{}
 	} else if c.visited[v] {
@@ -338,6 +342,18 @@ func address(v reflect.Value, box reflect.Value) uintptr {
 
 // unwrapBoxed is unwrap, also returning the last interface it went through,
 // which holds the result when the result is not addressable.
+// firstPointer is the first non-nil pointer unwrap would follow from v, or
+// the zero Value when it reaches anything else first.
+func firstPointer(v reflect.Value) reflect.Value {
+	for depth := 0; v.IsValid() && v.Kind() == reflect.Interface && !v.IsNil() && depth < maxDepth; depth++ {
+		v = v.Elem()
+	}
+	if v.IsValid() && v.Kind() == reflect.Ptr && !v.IsNil() {
+		return v
+	}
+	return reflect.Value{}
+}
+
 func unwrapBoxed(v reflect.Value) (reflect.Value, reflect.Value) {
 	var box reflect.Value
 	for depth := 0; v.IsValid() && (v.Kind() == reflect.Interface || v.Kind() == reflect.Ptr); depth++ {
@@ -366,6 +382,12 @@ func deepEqualsAt(lhs reflect.Value, rhs reflect.Value, c *comparison) bool {
 		// Nothing is recorded yet, so the boxes are not needed.
 		lhs, rhs = unwrap(lhs), unwrap(rhs)
 	} else {
+		// A pair of pointers compared again is a cycle through them (a
+		// pointer to an interface holding a value that points back), so it
+		// counts as equal, as in reflect.DeepEqual.
+		if l, r := firstPointer(lhs), firstPointer(rhs); l.IsValid() && r.IsValid() && seen(l, reflect.Value{}, r, reflect.Value{}, c) {
+			return true
+		}
 		lhs, lhsBox = unwrapBoxed(lhs)
 		rhs, rhsBox = unwrapBoxed(rhs)
 	}

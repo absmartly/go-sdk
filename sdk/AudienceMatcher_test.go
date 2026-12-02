@@ -553,25 +553,41 @@ func TestMembershipOnCyclicAttributesReturns(t *testing.T) {
 	other[0] = other
 	var pointer selfPointer
 	pointer = &pointer
-	for _, attrs := range []map[string]interface{}{{"a": cyclic, "b": other}, {"a": []interface{}{pointer}, "b": pointer}} {
+	var boxA, boxB interface{}
+	boxA = [1]*interface{}{&boxA}
+	boxB = [1]*interface{}{&boxB}
+	for _, attrs := range []map[string]interface{}{
+		{"a": cyclic, "b": other},
+		{"a": []interface{}{pointer}, "b": pointer},
+		{"a": []interface{}{boxA}, "b": boxB},
+	} {
 		for _, op := range []string{"in", "contains"} {
 			var experiment = ruleExperiment("exp", "")
 			experiment.Split = []float64{0, 1, 0}
 			experiment.Audience = `{"filter":[{"` + op + `":[{"var":"a"},{"var":"b"}]}]}`
+			experiment.AudienceStrict = true
 			var ctx, _ = newRuleContext(t, "production", withUnit(), experiment)
 			for name, value := range attrs {
 				assertAny(nil, ctx.SetAttribute(name, value), t)
 			}
-			var done = make(chan struct{})
+			type reads struct {
+				variant   int
+				value     interface{}
+				err, err2 error
+			}
+			var done = make(chan reads, 1)
 			go func() {
-				defer close(done)
-				assertAny(1, treatment(t, ctx, "exp"), t)
-				var value, err = ctx.GetVariableValue("color", nil)
-				assertAny(nil, err, t)
-				assertAny("green", value, t)
+				var r reads
+				r.variant, r.err = ctx.GetTreatment("exp")
+				r.value, r.err2 = ctx.GetVariableValue("color", nil)
+				done <- r
 			}()
 			select {
-			case <-done:
+			case r := <-done:
+				assertAny(nil, r.err, t)
+				assertAny(nil, r.err2, t)
+				assertAny(1, r.variant, t)
+				assertAny("green", r.value, t)
 			case <-time.After(5 * time.Second):
 				t.Fatalf("%s on a cyclic attribute did not return", op)
 			}
@@ -755,11 +771,19 @@ func TestMembershipOnDeepAndSharedAttributesMatches(t *testing.T) {
 			var ctx, _ = newRuleContext(t, "production", withUnit(), experiment)
 			assertAny(nil, ctx.SetAttribute("h", c.haystack), t)
 			assertAny(nil, ctx.SetAttribute("n", c.needle), t)
-			var done = make(chan int, 1)
-			go func() { done <- treatment(t, ctx, "exp") }()
+			type read struct {
+				variant int
+				err     error
+			}
+			var done = make(chan read, 1)
+			go func() {
+				var variant, err = ctx.GetTreatment("exp")
+				done <- read{variant, err}
+			}()
 			select {
-			case variant := <-done:
-				if variant != c.variant {
+			case r := <-done:
+				assertAny(nil, r.err, t)
+				if variant := r.variant; variant != c.variant {
 					t.Errorf("%s, %s: variant %d, want %d", c.name, op, variant, c.variant)
 				}
 			case <-time.After(5 * time.Second):
