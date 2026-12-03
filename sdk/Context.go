@@ -2799,13 +2799,14 @@ func (c *Context) closeAttempt() (*future.Future, *future.Future) {
 		if len(waitFor) > 0 {
 			c.EventLock_.Unlock()
 			var remaining = int32(len(waitFor))
+			var settled = func(value future.Value, err error) {
+				recordFailure(err)
+				if atomic.AddInt32(&remaining, -1) == 0 {
+					settle(false)
+				}
+			}
 			for _, f := range waitFor {
-				f.Listen(func(value future.Value, err error) {
-					recordFailure(err)
-					if atomic.AddInt32(&remaining, -1) == 0 {
-						settle(false)
-					}
-				})
+				f.Listen(settled)
 			}
 			return
 		}

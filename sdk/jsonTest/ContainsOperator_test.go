@@ -10,7 +10,6 @@ import (
 	"github.com/absmartly/go-sdk/sdk/jsonexpr/eval"
 )
 
-// inCase is one `in` evaluation, with want the result of `in`.
 type inCase struct {
 	name     string
 	haystack interface{}
@@ -18,8 +17,6 @@ type inCase struct {
 	want     interface{}
 }
 
-// inCases are the existing `in` cases (InOperator_test.go, the json.Number
-// cases of Evaluator_test.go and the audience cases), plus null operands.
 var inCases = []inCase{
 	{"string prefix", "abcsfbd", "abc", true},
 	{"string middle", "abcdefghijk", "def", true},

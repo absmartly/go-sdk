@@ -66,7 +66,6 @@ func TestDeepEqualsComparesSharedArraysByLength(t *testing.T) {
 	var a = []interface{}{1, 2, 3}
 	var b = []interface{}{1, 2, 4}
 	var expr = []interface{}{map[string]interface{}{"eq": []interface{}{map[string]interface{}{"var": "h"}, map[string]interface{}{"var": "n"}}}}
-	// Nested deep enough that the comparison tracks the lists it meets.
 	var nest = func(v interface{}) interface{} {
 		return trackedDepth(v)
 	}

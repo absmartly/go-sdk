@@ -204,8 +204,12 @@ func TestCompareCyclicMapsWithDifferentKeyTypes(t *testing.T) {
 		var a, b = stringCycle(n), anyCycle(n + 1)
 		for _, op := range []string{"in", "contains"} {
 			withinBound(t, op, time.Second, func() {
-				jsonexpr.EvaluateBooleanExpr(membershipExpr(op), map[string]interface{}{"h": []interface{}{a}, "n": b})
-				jsonexpr.EvaluateBooleanExpr(membershipExpr(op), map[string]interface{}{"h": []interface{}{b}, "n": a})
+				// A string-keyed map's keys are looked up in an interface{}-keyed
+				// one, not the other way round, as in v1.4.0: a string-keyed
+				// cycle in the haystack matches an interface{}-keyed needle, and
+				// not the reverse.
+				assert(true, jsonexpr.EvaluateBooleanExpr(membershipExpr(op), map[string]interface{}{"h": []interface{}{a}, "n": b}), t)
+				assert(false, jsonexpr.EvaluateBooleanExpr(membershipExpr(op), map[string]interface{}{"h": []interface{}{b}, "n": a}), t)
 			})
 		}
 	}
@@ -296,4 +300,142 @@ func TestCompareChainLongerThanTheBudget(t *testing.T) {
 	var evaluator = eval.Evaluator{}
 	assert(0, evaluator.Compare(reflect.ValueOf(leaf), reflect.ValueOf(chain)), t)
 	assert(0, evaluator.Compare(reflect.ValueOf(chain), reflect.ValueOf(leaf)), t)
+}
+
+type node struct {
+	Value float64
+	Next  *node
+}
+
+// structCycle is a cycle of n structs linked by pointers.
+func structCycle(n int) *node {
+	var nodes = make([]*node, n)
+	for i := range nodes {
+		nodes[i] = &node{Value: 1}
+	}
+	for i := range nodes {
+		nodes[i].Next = nodes[(i+1)%n]
+	}
+	return nodes[0]
+}
+
+// structChain is n structs linked by pointers, ending in nil.
+func structChain(n int, last float64) *node {
+	var head *node
+	for i := 0; i < n; i++ {
+		head = &node{Value: 1, Next: head}
+	}
+	head.Value = last
+	return head
+}
+
+// Structs are compared as reflect.DeepEqual compares them, without
+// recursing on the goroutine stack: struct cycles take time close to linear
+// in their size, and a long struct chain fits in a bounded stack.
+func TestCompareStructsWithCyclesAndDepth(t *testing.T) {
+	for _, n := range []int{400, 4000} {
+		var a, b = structCycle(n), structCycle(n + 1)
+		for _, op := range []string{"in", "contains"} {
+			withinBound(t, op, time.Second, func() {
+				assert(true, jsonexpr.EvaluateBooleanExpr(membershipExpr(op), map[string]interface{}{"h": []interface{}{a}, "n": b}), t)
+			})
+		}
+	}
+	var old = debug.SetMaxStack(8 << 20)
+	defer debug.SetMaxStack(old)
+	var evaluator = eval.Evaluator{}
+	assert(0, evaluator.Compare(reflect.ValueOf(structChain(200000, 1)), reflect.ValueOf(structChain(200000, 1))), t)
+	assert(nil, evaluator.Compare(reflect.ValueOf(structChain(200000, 1)), reflect.ValueOf(structChain(200000, 2))), t)
+	assert(0, evaluator.Compare(reflect.ValueOf([]interface{}{structChain(200000, 1)}), reflect.ValueOf([]interface{}{structChain(200000, 1)})), t)
+}
+
+// A membership test whose list repeats one candidate many times finds the
+// candidate unequal once past the direct path's budget, and remembers it:
+// 8,000 repeats of an 8,000-element list of lists would otherwise be 6.4e7
+// comparisons.
+func TestMembershipRepeatsOfOneCandidate(t *testing.T) {
+	const n = 8000
+	var candidate, needle = make([]interface{}, n), make([]interface{}, n)
+	for i := range candidate {
+		candidate[i], needle[i] = []interface{}{float64(i)}, []interface{}{float64(i)}
+	}
+	needle[n-1] = []interface{}{-1.0}
+	var haystack = make([]interface{}, n)
+	for i := range haystack {
+		haystack[i] = candidate
+	}
+	for _, op := range []string{"in", "contains"} {
+		withinBound(t, op, 5*time.Second, func() {
+			assert(false, jsonexpr.EvaluateBooleanExpr(membershipExpr(op), map[string]interface{}{"h": haystack, "n": needle}), t)
+		})
+	}
+}
+
+// Flat lists longer than the direct path's budget compare on the tracked
+// path without a stack entry per scalar element.
+func TestCompareFlatListsPastTheBudget(t *testing.T) {
+	const n = 3 << 20
+	var lhs, rhs = make([]interface{}, n), make([]interface{}, n)
+	for i := range lhs {
+		lhs[i], rhs[i] = float64(i), float64(i)
+	}
+	var evaluator = eval.Evaluator{}
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	assert(0, evaluator.Compare(reflect.ValueOf(lhs), reflect.ValueOf(rhs)), t)
+	runtime.ReadMemStats(&after)
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 1<<20 {
+		t.Errorf("comparing two flat lists of %d elements allocated %d bytes", n, allocated)
+	}
+	rhs[n-1] = -1.0
+	assert(nil, evaluator.Compare(reflect.ValueOf(lhs), reflect.ValueOf(rhs)), t)
+}
+
+type pairStruct struct {
+	First  float64
+	second interface{}
+}
+
+type myInt int
+type yourInt int
+type myString string
+type yourString string
+
+type otherPair struct {
+	First  float64
+	second interface{}
+}
+
+// The strict comparison reflect.DeepEqual makes, on the tracked path, tells
+// apart structs that differ in any field, exported or not, and values of
+// different types.
+func TestCompareStructsOnTheTrackedPath(t *testing.T) {
+	var evaluator = eval.Evaluator{}
+	var cases = []struct {
+		lhs, rhs interface{}
+		want     interface{}
+	}{
+		{pairStruct{1, "a"}, pairStruct{1, "a"}, 0},
+		{pairStruct{1, "a"}, pairStruct{2, "a"}, nil},
+		{pairStruct{1, "a"}, pairStruct{1, "b"}, nil},
+		{pairStruct{1, []int{1}}, pairStruct{1, []int{2}}, nil},
+		{pairStruct{1, "a"}, otherPair{1, "a"}, nil},
+		{&pairStruct{1, "a"}, &pairStruct{1, "a"}, 0},
+		{&pairStruct{1, "a"}, &pairStruct{1, "b"}, nil},
+		{pairStruct{1, myInt(1)}, pairStruct{1, yourInt(1)}, nil},
+		{&pairStruct{1, myInt(1)}, &pairStruct{1, yourInt(1)}, nil},
+		{&pairStruct{1, "a"}, &otherPair{1, "a"}, nil},
+		{[]interface{}{myString("x")}, []interface{}{yourString("x")}, nil},
+		{[]interface{}{[]myString{"x"}}, []interface{}{[]yourString{"x"}}, nil},
+	}
+	for i, c := range cases {
+		var got = evaluator.Compare(reflect.ValueOf(trackedDepth(c.lhs)), reflect.ValueOf(trackedDepth(c.rhs)))
+		if !reflect.DeepEqual(got, c.want) {
+			t.Errorf("case %d: %v, want %v", i, got, c.want)
+		}
+		if direct := evaluator.Compare(reflect.ValueOf([]interface{}{c.lhs}), reflect.ValueOf([]interface{}{c.rhs})); !reflect.DeepEqual(direct, c.want) {
+			t.Errorf("case %d direct: %v, want %v", i, direct, c.want)
+		}
+	}
 }
