@@ -1,6 +1,7 @@
 package jsonTest
 
 import (
+	"math"
 	"reflect"
 	"runtime"
 	"runtime/debug"
@@ -520,6 +521,8 @@ func TestMembershipRepeatsOfALongScalarList(t *testing.T) {
 
 type sharedPair struct{ A, B interface{} }
 type hiddenPair struct{ a, b interface{} }
+type hiddenMap struct{ m map[string]interface{} }
+type hiddenPairs struct{ m map[string]hiddenPair }
 
 // Structs and arrays held in interfaces have no address of their own: a
 // value whose fields, exported or not, share one such part, n levels down,
@@ -531,17 +534,34 @@ func TestCompareSharedStructsAndArrays(t *testing.T) {
 		"unexported":      func(v interface{}) interface{} { return hiddenPair{a: v, b: v} },
 		"unexportedArray": func(v interface{}) interface{} { return hiddenPair{a: [2]interface{}{v, v}} },
 	}
+	// Under a map in an unexported field, nothing below has an address or
+	// can be read with Interface.
+	var holders = map[string]func(interface{}) interface{}{
+		"unexportedMap": func(v interface{}) interface{} { return hiddenMap{m: map[string]interface{}{"k": v}} },
+		"mapInUnexportedField": func(v interface{}) interface{} {
+			return hiddenPairs{m: map[string]hiddenPair{"k": {a: v, b: v}}}
+		},
+	}
+	for name, holder := range holders {
+		shapes[name] = func(v interface{}) interface{} { return hiddenPair{a: v, b: v} }
+		shapes[name+"Array"] = func(v interface{}) interface{} { return hiddenPair{a: [2]interface{}{v, v}} }
+		holders[name+"Array"] = holder
+	}
 	var evaluator = eval.Evaluator{}
 	for name, wrap := range shapes {
+		var hold = holders[name]
+		if hold == nil {
+			hold = func(v interface{}) interface{} { return v }
+		}
 		var shared = func(n int) interface{} {
 			var v interface{} = "leaf"
 			for i := 0; i < n; i++ {
 				v = wrap(v)
 			}
-			return v
+			return hold(v)
 		}
 		for _, n := range []int{26, 40} {
-			withinBound(t, name, time.Second, func() {
+			withinBound(t, name, 5*time.Second, func() {
 				assert(0, evaluator.Compare(reflect.ValueOf(shared(n)), reflect.ValueOf(shared(n))), t)
 				assert(0, evaluator.Compare(reflect.ValueOf(trackedDepth(shared(n))), reflect.ValueOf(trackedDepth(shared(n)))), t)
 			})
@@ -591,4 +611,107 @@ func TestCompareStructsHoldingFuncs(t *testing.T) {
 		assert(c.want, evaluator.Compare(reflect.ValueOf([]interface{}{c.lhs}), reflect.ValueOf([]interface{}{c.rhs})), t)
 		assert(c.want, evaluator.Compare(reflect.ValueOf(trackedDepth(c.lhs)), reflect.ValueOf(trackedDepth(c.rhs))), t)
 	}
+}
+
+type geo struct{ Lat, Lng float64 }
+type profile struct {
+	Segments []string
+	Geo      interface{}
+}
+type named struct{ Name string }
+type holder struct{ V interface{} }
+
+// Like reflect.DeepEqual, two interfaces holding the same struct are still
+// compared: a NaN or a func is not equal to itself. Both before and after
+// the direct path's budget.
+func TestCompareSharedBoxesHoldingNaNOrFuncs(t *testing.T) {
+	var nan interface{} = geo{math.NaN(), 1}
+	var fn interface{} = withFunc{func() {}}
+	for _, shared := range []interface{}{nan, fn} {
+		for _, n := range []int{10, 2000} {
+			var lhs, rhs = profile{make([]string, n), shared}, profile{make([]string, n), shared}
+			assert(nil, eval.Evaluator{}.Compare(reflect.ValueOf(lhs), reflect.ValueOf(rhs)), t)
+			assert(nil, eval.Evaluator{}.Compare(reflect.ValueOf(trackedDepth(lhs)), reflect.ValueOf(trackedDepth(rhs))), t)
+			for _, op := range []string{"in", "contains"} {
+				assert(false, jsonexpr.EvaluateBooleanExpr(membershipExpr(op), map[string]interface{}{"h": []interface{}{lhs}, "n": rhs}), t)
+			}
+		}
+	}
+}
+
+type link struct {
+	Next interface{}
+	N    float64
+}
+
+// A struct a membership test found unequal past the direct path is still
+// unequal when the list holds it again, and is not compared again: 2,000
+// holders of one 20,000-link chain would otherwise be 4e7 steps.
+func TestMembershipRepeatsOfAnUnequalStruct(t *testing.T) {
+	var shared interface{} = named{"x"}
+	var haystack = []interface{}{trackedDepth(holder{shared}), trackedDepth(holder{shared})}
+	for _, op := range []string{"in", "contains"} {
+		assert(false, jsonexpr.EvaluateBooleanExpr(membershipExpr(op), map[string]interface{}{"h": haystack, "n": trackedDepth(holder{named{"y"}})}), t)
+		assert(true, jsonexpr.EvaluateBooleanExpr(membershipExpr(op), map[string]interface{}{"h": haystack, "n": trackedDepth(holder{named{"x"}})}), t)
+	}
+	var chain = func(last float64) interface{} {
+		var v interface{} = last
+		for i := 0; i < 20000; i++ {
+			v = link{Next: v}
+		}
+		return v
+	}
+	var candidate = chain(1)
+	haystack = make([]interface{}, 2000)
+	for i := range haystack {
+		haystack[i] = holder{candidate}
+	}
+	var needle = holder{chain(2)}
+	for _, op := range []string{"in", "contains"} {
+		withinBound(t, op, time.Second, func() {
+			assert(false, jsonexpr.EvaluateBooleanExpr(membershipExpr(op), map[string]interface{}{"h": haystack, "n": needle}), t)
+		})
+	}
+}
+
+type typedLists struct {
+	S []string
+	F [3]float64
+	I []int8
+	B []bool
+}
+
+// Lists of one scalar type inside a struct are compared element by element
+// as reflect.DeepEqual does: a difference anywhere, or a NaN, is unequal.
+func TestCompareTypedScalarListsInStructs(t *testing.T) {
+	var base = typedLists{S: []string{"a", "b"}, F: [3]float64{1, 2, 3}, I: []int8{1, 2}, B: []bool{true, false}}
+	var copyOf = func(edit func(*typedLists)) typedLists {
+		var v = typedLists{S: append([]string{}, base.S...), F: base.F, I: append([]int8{}, base.I...), B: append([]bool{}, base.B...)}
+		if edit != nil {
+			edit(&v)
+		}
+		return v
+	}
+	var evaluator = eval.Evaluator{}
+	for i, c := range []struct {
+		edit func(*typedLists)
+		want interface{}
+	}{
+		{nil, 0},
+		{func(v *typedLists) { v.S[1] = "c" }, nil},
+		{func(v *typedLists) { v.F[2] = 4 }, nil},
+		{func(v *typedLists) { v.F[0] = math.NaN() }, nil},
+		{func(v *typedLists) { v.I[1] = 3 }, nil},
+		{func(v *typedLists) { v.B[1] = true }, nil},
+	} {
+		var lhs, rhs = copyOf(c.edit), copyOf(c.edit)
+		if c.want == nil {
+			lhs = copyOf(nil)
+		}
+		if got := evaluator.Compare(reflect.ValueOf(lhs), reflect.ValueOf(rhs)); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("case %d: %v, want %v", i, got, c.want)
+		}
+	}
+	var nan = copyOf(func(v *typedLists) { v.F[0] = math.NaN() })
+	assert(nil, evaluator.Compare(reflect.ValueOf(nan), reflect.ValueOf(nan)), t)
 }

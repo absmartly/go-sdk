@@ -267,7 +267,6 @@ func toFloat(v reflect.Value) (float64, bool) {
 const (
 	sessionBudget = 1 << 21
 	directDepth   = 1 << 12
-	strictBudget  = 1 << 10
 )
 
 // session is the state of one Compare, or of the comparisons the in operator
@@ -332,17 +331,10 @@ func (s *session) deepEquals(lhs reflect.Value, rhs reflect.Value) bool {
 // nesting cannot overflow the stack or take super-linear time.
 func (s *session) strictEquals(lhs reflect.Value, rhs reflect.Value) bool {
 	if s.budget > 0 {
-		// reflect.DeepEqual, which v1.4.0 used here, remembers what it visits
-		// from the start, so shared parts never cost it more than once: the
-		// strict direct path hands over after strictBudget steps.
 		var budget = s.budget
-		if budget > strictBudget {
-			budget = strictBudget
-		}
-		var spent = budget
 		var equal = directStrict(lhs, rhs, &budget, 0)
 		if budget >= 0 {
-			s.budget -= spent - budget
+			s.budget = budget
 			return equal
 		}
 	}
@@ -571,6 +563,16 @@ func directStrict(lhs reflect.Value, rhs reflect.Value, budget *int, depth int) 
 		}
 		fallthrough
 	case reflect.Array:
+		if !composite(lhs.Type().Elem().Kind()) {
+			// Elements of one type that hold no other values, compared in
+			// place at one step each.
+			var n = lhs.Len()
+			if *budget -= n; *budget < 0 {
+				*budget = -1
+				return false
+			}
+			return strictLeaves(lhs, rhs, n)
+		}
 		for i := 0; i < lhs.Len(); i++ {
 			if !directStrict(lhs.Index(i), rhs.Index(i), budget, depth+1) {
 				return false
@@ -601,6 +603,38 @@ func directStrict(lhs reflect.Value, rhs reflect.Value, budget *int, depth int) 
 		return true
 	}
 	return strictLeaf(lhs, rhs)
+}
+
+// strictLeaves is strictLeaf on the first n elements of two lists of the same
+// type, with the kind switch out of the loop for the common kinds.
+func strictLeaves(lhs reflect.Value, rhs reflect.Value, n int) bool {
+	switch lhs.Type().Elem().Kind() {
+	case reflect.String:
+		for i := 0; i < n; i++ {
+			if lhs.Index(i).String() != rhs.Index(i).String() {
+				return false
+			}
+		}
+	case reflect.Float32, reflect.Float64:
+		for i := 0; i < n; i++ {
+			if lhs.Index(i).Float() != rhs.Index(i).Float() {
+				return false
+			}
+		}
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		for i := 0; i < n; i++ {
+			if lhs.Index(i).Int() != rhs.Index(i).Int() {
+				return false
+			}
+		}
+	default:
+		for i := 0; i < n; i++ {
+			if !strictLeaf(lhs.Index(i), rhs.Index(i)) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // strictLeaf is reflect.DeepEqual on two values of the same type that hold
@@ -928,6 +962,7 @@ func (t *tracker) strictStep(p tracked) bool {
 		if !lhs.IsValid() || !rhs.IsValid() {
 			return lhs.IsValid() == rhs.IsValid()
 		}
+		lhs, rhs = readable(lhs), readable(rhs)
 		if lhs.Type() != rhs.Type() {
 			return false
 		}
@@ -941,8 +976,10 @@ func (t *tracker) strictStep(p tracked) bool {
 			// A struct or array held by value in an interface has no address,
 			// but the interface's data word and its type identify it, as
 			// node() does for arrays: shared parts are then compared once.
-			// Viewed at that word, its fields are addressable, so interfaces
-			// in unexported fields are identified too.
+			// Viewed at that word, its fields are addressable, so readable
+			// identifies interfaces in unexported fields too. Like
+			// reflect.DeepEqual, two interfaces holding the same word are
+			// still compared, as a NaN or a func is not equal to itself.
 			if lhs.Type() == rhs.Type() && (lhs.Kind() == reflect.Struct || lhs.Kind() == reflect.Array) {
 				if lw, rw := boxWord(lbox), boxWord(rbox); lw != nil && rw != nil {
 					var at, fresh = t.boxEnter(uintptr(lw), uintptr(rw), lhs.Type(), up)
@@ -1036,6 +1073,15 @@ func (t *tracker) strictEnter(lhs reflect.Value, rhs reflect.Value, length int, 
 	return at, true
 }
 
+// readable is v, readable with Interface also when it was reached through an
+// unexported field, so the interfaces and maps below it get an identity.
+func readable(v reflect.Value) reflect.Value {
+	if v.CanAddr() && !v.CanInterface() {
+		return reflect.NewAt(v.Type(), unsafe.Pointer(v.UnsafeAddr())).Elem()
+	}
+	return v
+}
+
 // boxWord is the data word of the interface box when it points to the value
 // it holds, nil when the value is stored in the word itself (a value no
 // larger than a pointer), which then has no identity of its own, or when the
@@ -1063,7 +1109,7 @@ func (t *tracker) boxEnter(lhs uintptr, rhs uintptr, typ reflect.Type, up int) (
 	if at, ok = t.enter(lkey, rkey, up); !ok {
 		return at, false
 	}
-	if lhs == rhs || t.joined(t.strictID(lkey), t.strictID(rkey)) {
+	if t.joined(t.strictID(lkey), t.strictID(rkey)) {
 		return -2, false
 	}
 	return at, true
