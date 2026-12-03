@@ -15,7 +15,7 @@ type BinaryOperator struct {
 
 func (v BinaryOperator) Evaluate(evaluator eval.Evaluator, args interface{}) interface{} {
 	var rt = reflect.TypeOf(args)
-	if rt.Kind() == reflect.Slice || rt.Kind() == reflect.Array {
+	if rt != nil && (rt.Kind() == reflect.Slice || rt.Kind() == reflect.Array) {
 		var argsList = reflect.ValueOf(args)
 
 		if argsList.Len() > 0 {

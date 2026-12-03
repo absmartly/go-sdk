@@ -7,6 +7,9 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"unsafe"
+
+	"github.com/absmartly/go-sdk/sdk/jsonexpr/internal/membership"
 )
 
 type Evaluator struct {
@@ -31,6 +34,12 @@ func (e Evaluator) Evaluate(expr reflect.Value) interface{} {
 }
 
 func (e Evaluator) Compare(lhs reflect.Value, rhs reflect.Value) interface{} {
+	var s = session{budget: sessionBudget}
+	return e.compare(lhs, rhs, &s)
+}
+
+// compare is Compare within session s.
+func (e Evaluator) compare(lhs reflect.Value, rhs reflect.Value, s *session) interface{} {
 	if lhs.IsValid() && rhs.IsValid() {
 		if lhs.IsZero() && rhs.IsZero() {
 			return 0
@@ -71,15 +80,15 @@ func (e Evaluator) Compare(lhs reflect.Value, rhs reflect.Value) interface{} {
 		}
 	}
 
-	if isCollection(lhs) && isCollection(rhs) {
-		if deepEquals(lhs, rhs) {
+	if s.isCollection(lhs) && s.isCollection(rhs) {
+		if s.deepEquals(lhs, rhs) {
 			return 0
 		}
 		return nil
 	}
 
 	if lhs.IsValid() && rhs.IsValid() && lhs.Kind() == rhs.Kind() {
-		if reflect.DeepEqual(lhs.Interface(), rhs.Interface()) {
+		if s.strictEquals(lhs, rhs) {
 			return 0
 		}
 	}
@@ -169,11 +178,14 @@ func (e Evaluator) ExtractVar(path string) interface{} {
 
 	for i := 0; i < len(frags); i++ {
 		var tp = reflect.TypeOf(target)
+		if tp == nil {
+			return nil
+		}
 		var vlof = reflect.ValueOf(target)
 		var value interface{}
 		if tp.Kind() == reflect.Slice || tp.Kind() == reflect.Array {
 			if result, err := strconv.ParseInt(frags[i], 10, 32); err == nil {
-				if vlof.Len() <= int(result) {
+				if result < 0 || vlof.Len() <= int(result) {
 					return nil
 				}
 				var tmp = vlof.Index(int(result))
@@ -181,10 +193,22 @@ func (e Evaluator) ExtractVar(path string) interface{} {
 					value = tmp.Interface()
 				}
 			}
+		} else if m, ok := target.(map[string]interface{}); ok {
+			// The map decoded JSON gives, read without reflection.
+			value = m[frags[i]]
 		} else if tp.Kind() == reflect.Map {
-			var tmp = vlof.MapIndex(reflect.ValueOf(frags[i]))
-			if tmp.IsValid() && !tmp.IsZero() {
-				value = tmp.Interface()
+			// A path segment is a string: MapIndex panics on a map whose keys
+			// cannot hold one, so such a map has no value at that path.
+			var keyType = tp.Key()
+			if keyType == stringType || keyType.Kind() == reflect.String || stringType.AssignableTo(keyType) {
+				var key = reflect.ValueOf(frags[i])
+				if keyType != stringType && keyType.Kind() == reflect.String {
+					key = key.Convert(keyType)
+				}
+				var tmp = vlof.MapIndex(key)
+				if tmp.IsValid() && !tmp.IsZero() {
+					value = tmp.Interface()
+				}
 			}
 		}
 
@@ -200,6 +224,8 @@ func (e Evaluator) ExtractVar(path string) interface{} {
 }
 
 var jsonNumberType = reflect.TypeOf(json.Number(""))
+
+var stringType = reflect.TypeOf("")
 
 // numberValue is a json.Number (a value decoded with UseNumber) as the
 // float64 it denotes, as the JS SDK holds every JSON number: a literal
@@ -218,19 +244,8 @@ func numberValue(x reflect.Value) reflect.Value {
 	return x
 }
 
-func unwrap(v reflect.Value) reflect.Value {
-	for v.IsValid() && (v.Kind() == reflect.Interface || v.Kind() == reflect.Ptr) {
-		if v.IsNil() {
-			return reflect.Value{}
-		}
-		v = v.Elem()
-	}
-	return v
-}
-
-func isCollection(v reflect.Value) bool {
-	v = unwrap(v)
-	return v.IsValid() && (v.Kind() == reflect.Slice || v.Kind() == reflect.Array || v.Kind() == reflect.Map)
+func collectionKind(v reflect.Value) bool {
+	return v.Kind() == reflect.Slice || v.Kind() == reflect.Array || v.Kind() == reflect.Map
 }
 
 func toFloat(v reflect.Value) (float64, bool) {
@@ -245,9 +260,225 @@ func toFloat(v reflect.Value) (float64, bool) {
 	return 0, false
 }
 
-func deepEquals(lhs reflect.Value, rhs reflect.Value) bool {
-	lhs = numberValue(unwrap(lhs))
-	rhs = numberValue(unwrap(rhs))
+// The direct path keeps no state: ordinary audience values, and lists of up
+// to about two million elements in one session, compare there as in v1.4.0,
+// without allocating. It hands over to the tracked path when a comparison
+// goes deeper than directDepth, which a cycle does at once and which keeps
+// the recursion on the goroutine stack small, or when the comparisons of
+// one session take more than sessionBudget steps, which bounds the work a
+// value with many shared parts can cost before the tracked path takes over.
+const (
+	sessionBudget = 1 << 21
+	directDepth   = 1 << 12
+	strictSteps   = 1 << 6
+)
+
+// session is the state of one Compare, or of the comparisons the in operator
+// makes between its needle and each element of a list.
+type session struct {
+	budget   int
+	resolved map[resolveKey]resolution
+	// unequal holds the pairs of lists, maps and pointers the tracked path
+	// found unequal, so the comparisons of a session, such as the in
+	// operator's needle against each element of a list, find a difference
+	// they already found at once.
+	unequal map[[2]identity]bool
+}
+
+func init() {
+	membership.Contains = func(list reflect.Value, needle reflect.Value) bool {
+		var e Evaluator
+		var s = session{budget: sessionBudget}
+		for i := 0; i < list.Len(); i++ {
+			var result = e.compare(reflect.ValueOf(list.Index(i).Interface()), needle, &s)
+			if result != nil && reflect.ValueOf(result).Int() == 0 {
+				return true
+			}
+		}
+		return false
+	}
+}
+
+func (s *session) isCollection(v reflect.Value) bool {
+	if s.budget > 0 {
+		var budget = s.budget
+		var unwrapped = numberValue(directUnwrap(v, &budget))
+		if budget >= 0 {
+			s.budget = budget
+			return collectionKind(unwrapped)
+		}
+	}
+	s.budget = -1
+	var r resolution
+	r, s.resolved = resolve(v, s.resolved)
+	return collectionKind(r.value)
+}
+
+func (s *session) deepEquals(lhs reflect.Value, rhs reflect.Value) bool {
+	if s.budget > 0 {
+		var budget = s.budget
+		var equal = directEquals(lhs, rhs, &budget, 0)
+		if budget >= 0 {
+			s.budget = budget
+			return equal
+		}
+	}
+	s.budget = -1
+	var equal bool
+	equal, s.resolved, s.unequal = trackedEquals(lhs, rhs, false, s.resolved, s.unequal)
+	return equal
+}
+
+// strictEquals is reflect.DeepEqual(lhs.Interface(), rhs.Interface()) for
+// the values Compare does not convert, on the same direct and tracked paths
+// as deepEquals, so a struct or a pointer with cycles, shared parts or deep
+// nesting cannot overflow the stack or take super-linear time.
+func (s *session) strictEquals(lhs reflect.Value, rhs reflect.Value) bool {
+	if s.budget > 0 {
+		var budget, st = s.budget, strictState{steps: strictSteps}
+		var equal = directStrict(lhs, rhs, &budget, &st, 0)
+		if budget >= 0 {
+			s.budget = budget
+			return equal
+		}
+	}
+	s.budget = -1
+	var equal bool
+	equal, s.resolved, s.unequal = trackedEquals(lhs, rhs, true, s.resolved, s.unequal)
+	return equal
+}
+
+// trackedEquals is deepEquals, or strictEquals when strict, on the tracked
+// path. resolved and unequal are the session's pointer resolutions and
+// failed pairs, shared with its other comparisons, and returned with the
+// ones this comparison adds.
+func trackedEquals(lhs reflect.Value, rhs reflect.Value, strict bool, resolved map[resolveKey]resolution,
+	unequal map[[2]identity]bool) (bool, map[resolveKey]resolution, map[[2]identity]bool) {
+	var t = tracker{resolved: resolved, unequal: unequal}
+	var equal = t.run(lhs, rhs, strict)
+	if equal && t.asymmetric {
+		equal = t.orientedEquals(lhs, rhs)
+	}
+	return equal, t.resolved, t.unequal
+}
+
+// orientedEquals settles a comparison that met maps whose key types differ.
+// A map's keys are looked up in the other map only when its key type is
+// assignable to the other's (a map[string] matches a map[interface{}], but
+// not the other way round), so joining pairs by transitivity may have
+// skipped a pair that fails that test.
+//
+// Every pair the comparison reaches lies within a group of values it found
+// equal, so the comparison holds when, in every group, each key type of a map
+// reached from the left value is assignable to each key type of a map
+// reached from the right one. That check is linear. When it fails, an acyclic
+// value is compared again pair by pair, which costs no more than v1.4.0's
+// own walk; a cyclic one is unequal, as v1.4.0 never found a cyclic value
+// equal (it either found a difference or overflowed the stack).
+func (t *tracker) orientedEquals(lhs reflect.Value, rhs reflect.Value) bool {
+	var lreach, lcyclic = t.reach(t.roots[0])
+	var rreach, rcyclic = t.reach(t.roots[1])
+	type keyTypes struct{ lhs, rhs []reflect.Type }
+	var groups = map[int]*keyTypes{}
+	for id, key := range t.keyTypes {
+		if key == nil || (!lreach[id] && !rreach[id]) {
+			continue
+		}
+		var root = t.find(id)
+		var g = groups[root]
+		if g == nil {
+			g = &keyTypes{}
+			groups[root] = g
+		}
+		if lreach[id] {
+			g.lhs = appendType(g.lhs, key)
+		}
+		if rreach[id] {
+			g.rhs = appendType(g.rhs, key)
+		}
+	}
+	var assignable = true
+	for _, g := range groups {
+		for _, l := range g.lhs {
+			for _, r := range g.rhs {
+				if !l.AssignableTo(r) {
+					assignable = false
+				}
+			}
+		}
+	}
+	if assignable {
+		return true
+	}
+	if lcyclic || rcyclic {
+		return false
+	}
+	var exact = tracker{resolved: t.resolved, unequal: t.unequal, ordered: true}
+	var equal = exact.run(lhs, rhs, false)
+	t.resolved, t.unequal = exact.resolved, exact.unequal
+	return equal
+}
+
+func appendType(types []reflect.Type, typ reflect.Type) []reflect.Type {
+	for _, have := range types {
+		if have == typ {
+			return types
+		}
+	}
+	return append(types, typ)
+}
+
+// reach marks the identities reachable from root, and reports whether one of
+// them is reachable from itself.
+func (t *tracker) reach(root int) ([]bool, bool) {
+	var reached = make([]bool, len(t.parent))
+	if root < 0 {
+		return reached, false
+	}
+	var onPath = make([]bool, len(t.parent))
+	var cyclic bool
+	type frame struct{ id, next int }
+	var stack = []frame{{root, 0}}
+	reached[root], onPath[root] = true, true
+	for len(stack) > 0 {
+		var top = &stack[len(stack)-1]
+		if top.next < len(t.children[top.id]) {
+			var child = t.children[top.id][top.next]
+			top.next++
+			if onPath[child] {
+				cyclic = true
+			} else if !reached[child] {
+				reached[child], onPath[child] = true, true
+				stack = append(stack, frame{child, 0})
+			}
+			continue
+		}
+		onPath[top.id] = false
+		stack = stack[:len(stack)-1]
+	}
+	return reached, cyclic
+}
+
+// directEquals is v1.4.0's deepEquals, one step of the budget per pair and
+// per pointer or interface followed, at nesting depth. It reports an unequal
+// pair as soon as it finds one; when it runs out of budget or depth first it
+// sets the budget below zero, its result is meaningless and the caller
+// starts again on the tracked path.
+func directEquals(lhs reflect.Value, rhs reflect.Value, budget *int, depth int) bool {
+	if *budget--; *budget < 0 || depth > directDepth {
+		*budget = -1
+		return false
+	}
+	if lhs.Kind() == reflect.Interface || lhs.Kind() == reflect.Ptr {
+		lhs = directUnwrap(lhs, budget)
+	}
+	if rhs.Kind() == reflect.Interface || rhs.Kind() == reflect.Ptr {
+		rhs = directUnwrap(rhs, budget)
+	}
+	if *budget < 0 {
+		return false
+	}
+	lhs, rhs = numberValue(lhs), numberValue(rhs)
 	if !lhs.IsValid() || !rhs.IsValid() {
 		return !lhs.IsValid() && !rhs.IsValid()
 	}
@@ -265,8 +496,15 @@ func deepEquals(lhs reflect.Value, rhs reflect.Value) bool {
 		if lhs.Len() != rhs.Len() {
 			return false
 		}
+		if lhs.Kind() == reflect.Slice && rhs.Kind() == reflect.Slice {
+			if l, ok := lhs.Interface().([]interface{}); ok {
+				if r, ok := rhs.Interface().([]interface{}); ok {
+					return directEqualsElements(l, r, budget, depth)
+				}
+			}
+		}
 		for i := 0; i < lhs.Len(); i++ {
-			if !deepEquals(lhs.Index(i), rhs.Index(i)) {
+			if !directEquals(lhs.Index(i), rhs.Index(i), budget, depth+1) {
 				return false
 			}
 		}
@@ -282,7 +520,7 @@ func deepEquals(lhs reflect.Value, rhs reflect.Value) bool {
 				return false
 			}
 			rv := rhs.MapIndex(key)
-			if !rv.IsValid() || !deepEquals(iter.Value(), rv) {
+			if !rv.IsValid() || !directEquals(iter.Value(), rv, budget, depth+1) {
 				return false
 			}
 		}
@@ -292,5 +530,910 @@ func deepEquals(lhs reflect.Value, rhs reflect.Value) bool {
 	if lhs.Kind() != rhs.Kind() {
 		return false
 	}
-	return reflect.DeepEqual(lhs.Interface(), rhs.Interface())
+	var st = strictState{steps: strictSteps}
+	return directStrict(lhs, rhs, budget, &st, depth+1)
+}
+
+// strictState is what directStrict remembers across one comparison: how many
+// more pointers, interfaces, maps and lists of such values it may enter
+// before it remembers the pairs it enters, as reflect.DeepEqual does from the
+// start, so a value whose parts are shared costs no more than once each,
+// while small values allocate nothing.
+type strictState struct {
+	steps   int
+	visited map[strictVisit]bool
+}
+
+type strictVisit struct {
+	lhs, rhs uintptr
+	typ      reflect.Type
+	length   int
+}
+
+// seen reports whether the pair, identified by key, was entered before in
+// this comparison once the state remembers pairs, and records it otherwise.
+// A pair entered before is either still being compared or compared equal,
+// as a difference ends the comparison, so it is taken as equal, as
+// reflect.DeepEqual takes it. ok is false when the state remembers pairs
+// and the pair has no identity (a value without an address reached through
+// an unexported field): the tracked path, which copies such values, takes
+// over.
+func (st *strictState) seen(key strictVisit) (seen bool, ok bool) {
+	if st.steps--; st.steps >= 0 {
+		return false, true
+	}
+	if key.lhs == 0 || key.rhs == 0 {
+		return false, false
+	}
+	if st.visited[key] {
+		return true, true
+	}
+	if st.visited == nil {
+		st.visited = map[strictVisit]bool{}
+	}
+	st.visited[key] = true
+	return false, true
+}
+
+// visit is seen for directStrict: it reports whether the pair needs no more
+// work, with equal its result, and spends the budget when the tracked path
+// must take over.
+func (st *strictState) visit(key strictVisit, budget *int) (done bool, equal bool) {
+	var seen, ok = st.seen(key)
+	if !ok {
+		*budget = -1
+		return true, false
+	}
+	return seen, seen
+}
+
+// directStrict is reflect.DeepEqual on the direct path: the same results,
+// with the budget and depth of directEquals, so a value it cannot finish
+// goes to the tracked path instead of growing the stack.
+func directStrict(lhs reflect.Value, rhs reflect.Value, budget *int, st *strictState, depth int) bool {
+	if *budget--; *budget < 0 || depth > directDepth {
+		*budget = -1
+		return false
+	}
+	if !lhs.IsValid() || !rhs.IsValid() {
+		return lhs.IsValid() == rhs.IsValid()
+	}
+	if lhs.Type() != rhs.Type() {
+		return false
+	}
+	switch lhs.Kind() {
+	case reflect.Interface:
+		if lhs.IsNil() || rhs.IsNil() {
+			return lhs.IsNil() == rhs.IsNil()
+		}
+		// A struct or array held by value is identified by the interface's
+		// data word, as on the tracked path. One no larger than a pointer is
+		// stored in the word itself, holds no value that can be shared more
+		// than once per path, and is compared without being remembered.
+		var lbox, rbox = lhs, rhs
+		lhs, rhs = lhs.Elem(), rhs.Elem()
+		if k := lhs.Kind(); (k == reflect.Struct || k == reflect.Array) && lhs.Type().Size() > unsafe.Sizeof(uintptr(0)) {
+			if done, equal := st.visit(strictVisit{uintptr(boxWord(lbox)), uintptr(boxWord(rbox)), lhs.Type(), -2}, budget); done {
+				return equal
+			}
+		}
+		return directStrict(lhs, rhs, budget, st, depth+1)
+	case reflect.Ptr:
+		if lhs.Pointer() == rhs.Pointer() {
+			return true
+		}
+		if lhs.IsNil() || rhs.IsNil() {
+			return false
+		}
+		if done, equal := st.visit(strictVisit{lhs.Pointer(), rhs.Pointer(), lhs.Type(), -1}, budget); done {
+			return equal
+		}
+		return directStrict(lhs.Elem(), rhs.Elem(), budget, st, depth+1)
+	case reflect.Slice:
+		if lhs.IsNil() != rhs.IsNil() || lhs.Len() != rhs.Len() {
+			return false
+		}
+		if lhs.Pointer() == rhs.Pointer() {
+			return true
+		}
+		if composite(lhs.Type().Elem().Kind()) {
+			if done, equal := st.visit(strictVisit{lhs.Pointer(), rhs.Pointer(), lhs.Type(), lhs.Len()}, budget); done {
+				return equal
+			}
+		}
+		fallthrough
+	case reflect.Array:
+		if !composite(lhs.Type().Elem().Kind()) {
+			// Elements of one type that hold no other values, compared in
+			// place at one step each.
+			var n = lhs.Len()
+			if *budget -= n; *budget < 0 {
+				*budget = -1
+				return false
+			}
+			return strictLeaves(lhs, rhs, n)
+		}
+		for i := 0; i < lhs.Len(); i++ {
+			if !directStrict(lhs.Index(i), rhs.Index(i), budget, st, depth+1) {
+				return false
+			}
+		}
+		return true
+	case reflect.Struct:
+		for i, n := 0, lhs.NumField(); i < n; i++ {
+			if !directStrict(lhs.Field(i), rhs.Field(i), budget, st, depth+1) {
+				return false
+			}
+		}
+		return true
+	case reflect.Map:
+		if lhs.IsNil() != rhs.IsNil() || lhs.Len() != rhs.Len() {
+			return false
+		}
+		if lhs.Pointer() == rhs.Pointer() {
+			return true
+		}
+		if done, equal := st.visit(strictVisit{lhs.Pointer(), rhs.Pointer(), lhs.Type(), -1}, budget); done {
+			return equal
+		}
+		var iter = lhs.MapRange()
+		for iter.Next() {
+			var rv = rhs.MapIndex(iter.Key())
+			if !rv.IsValid() || !directStrict(iter.Value(), rv, budget, st, depth+1) {
+				return false
+			}
+		}
+		return true
+	}
+	return strictLeaf(lhs, rhs)
+}
+
+// strictLeaves is strictLeaf on the first n elements of two lists of the same
+// type, with the kind switch out of the loop for the common kinds.
+func strictLeaves(lhs reflect.Value, rhs reflect.Value, n int) bool {
+	switch lhs.Type().Elem().Kind() {
+	case reflect.String:
+		for i := 0; i < n; i++ {
+			if lhs.Index(i).String() != rhs.Index(i).String() {
+				return false
+			}
+		}
+	case reflect.Float32, reflect.Float64:
+		for i := 0; i < n; i++ {
+			if lhs.Index(i).Float() != rhs.Index(i).Float() {
+				return false
+			}
+		}
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		for i := 0; i < n; i++ {
+			if lhs.Index(i).Int() != rhs.Index(i).Int() {
+				return false
+			}
+		}
+	default:
+		for i := 0; i < n; i++ {
+			if !strictLeaf(lhs.Index(i), rhs.Index(i)) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// strictLeaf is reflect.DeepEqual on two values of the same type that hold
+// no other values. It reads them without Interface, so it also works on
+// unexported struct fields.
+func strictLeaf(lhs reflect.Value, rhs reflect.Value) bool {
+	switch lhs.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return lhs.Int() == rhs.Int()
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return lhs.Uint() == rhs.Uint()
+	case reflect.String:
+		return lhs.String() == rhs.String()
+	case reflect.Bool:
+		return lhs.Bool() == rhs.Bool()
+	case reflect.Float32, reflect.Float64:
+		return lhs.Float() == rhs.Float()
+	case reflect.Complex64, reflect.Complex128:
+		return lhs.Complex() == rhs.Complex()
+	case reflect.Func:
+		return lhs.IsNil() && rhs.IsNil()
+	case reflect.Chan, reflect.UnsafePointer:
+		return lhs.Pointer() == rhs.Pointer()
+	}
+	return false
+}
+
+// composite reports whether a value of kind k may hold other values.
+func composite(k reflect.Kind) bool {
+	switch k {
+	case reflect.Interface, reflect.Ptr, reflect.Slice, reflect.Array, reflect.Map, reflect.Struct:
+		return true
+	}
+	return false
+}
+
+// directEqualsElements is directEquals on the elements of two lists of the
+// type audience values decode to.
+func directEqualsElements(lhs []interface{}, rhs []interface{}, budget *int, depth int) bool {
+	for i := range lhs {
+		if !directEquals(reflect.ValueOf(lhs[i]), reflect.ValueOf(rhs[i]), budget, depth+1) {
+			return false
+		}
+	}
+	return true
+}
+
+// directUnwrap follows pointers and interfaces to the value they hold, one
+// step of the budget each; a nil one gives the zero Value.
+func directUnwrap(v reflect.Value, budget *int) reflect.Value {
+	for v.Kind() == reflect.Interface || v.Kind() == reflect.Ptr {
+		if *budget--; *budget < 0 || v.IsNil() {
+			return reflect.Value{}
+		}
+		v = v.Elem()
+	}
+	return v
+}
+
+// A pair is what two unwrapped values are to each other.
+type pair int
+
+const (
+	pairDecided pair = iota // equal or not, without looking inside
+	pairList                // two lists of the same length
+	pairMap                 // two maps of the same length
+	pairStrict              // two values compared as reflect.DeepEqual does
+)
+
+// scalarEquals is directEquals for the tracked path: it compares two
+// unwrapped values the same way, and reports when they are two lists or two
+// maps of the same length, whose elements decide.
+func scalarEquals(lhs reflect.Value, rhs reflect.Value) (bool, pair) {
+	if !lhs.IsValid() || !rhs.IsValid() {
+		return !lhs.IsValid() && !rhs.IsValid(), pairDecided
+	}
+	if lf, ok := toFloat(lhs); ok {
+		var rf, rok = toFloat(rhs)
+		return rok && (lf == rf || (math.IsNaN(lf) && math.IsNaN(rf))), pairDecided
+	}
+	switch lhs.Kind() {
+	case reflect.Slice, reflect.Array:
+		if (rhs.Kind() != reflect.Slice && rhs.Kind() != reflect.Array) || lhs.Len() != rhs.Len() {
+			return false, pairDecided
+		}
+		return true, pairList
+	case reflect.Map:
+		if rhs.Kind() != reflect.Map || lhs.Len() != rhs.Len() {
+			return false, pairDecided
+		}
+		return true, pairMap
+	}
+	if lhs.Type() != rhs.Type() {
+		return false, pairDecided
+	}
+	if composite(lhs.Kind()) {
+		return true, pairStrict
+	}
+	return strictLeaf(lhs, rhs), pairDecided
+}
+
+// mapValue is rhs[key], or false when rhs has no such key or cannot hold it.
+func mapValue(rhs reflect.Value, key reflect.Value) (reflect.Value, bool) {
+	if !key.Type().AssignableTo(rhs.Type().Key()) {
+		return reflect.Value{}, false
+	}
+	var value = rhs.MapIndex(key)
+	return value, value.IsValid()
+}
+
+type resolveKey struct {
+	address uintptr
+	typ     reflect.Type
+}
+
+// resolution is what a value leads to through pointers and interfaces, and
+// the interface that holds it when no pointer follows that interface.
+type resolution struct {
+	value, box reflect.Value
+}
+
+// resolve follows pointers and interfaces to the value they hold. Every
+// pointer on the way resolves once per session, recorded in resolved (which
+// it returns, made when nil), so many references to one long chain cost one
+// walk. A chain that loops back on itself resolves to the pointer where the
+// loop closes, which is not nil.
+func resolve(v reflect.Value, resolved map[resolveKey]resolution) (resolution, map[resolveKey]resolution) {
+	var r resolution
+	var path []resolveKey
+	var found bool
+	for !found && (v.Kind() == reflect.Interface || v.Kind() == reflect.Ptr) {
+		switch {
+		case v.IsNil():
+			v, r.box = reflect.Value{}, reflect.Value{}
+			found = true
+		case v.Kind() == reflect.Interface:
+			r.box = v
+			v = v.Elem()
+		default:
+			var key = resolveKey{v.Pointer(), v.Type()}
+			if known, ok := resolved[key]; ok {
+				r, found = known, true
+				break
+			}
+			if resolved == nil {
+				resolved = map[resolveKey]resolution{}
+			}
+			resolved[key] = resolution{value: v}
+			path = append(path, key)
+			r.box = reflect.Value{}
+			v = v.Elem()
+		}
+	}
+	if !found || !v.IsValid() {
+		r.value = numberValue(v)
+	}
+	for _, key := range path {
+		resolved[key] = r
+	}
+	return r, resolved
+}
+
+// identity is what the tracked path knows a list or map by, so that meeting
+// it again is recognised. Two values with the same identity are the same
+// value.
+type identity struct {
+	space   int8
+	address uintptr
+	parent  int
+	index   int
+	key     interface{}
+	typ     reflect.Type
+	length  int
+}
+
+const (
+	spaceAddress  int8 = iota // where a slice's or map's data, or an addressable array, lives
+	spaceBox                  // an array held in an interface, by the interface's data word
+	spaceElement              // an array element of a list with no address, by its list and index
+	spaceMapValue             // a map's value, by its map and key
+	spaceStrict               // a pointer, slice or map compared as reflect.DeepEqual does
+)
+
+// global reports whether an identity means the same value in every
+// comparison of a session, so a pair of them can be remembered as unequal.
+func (k identity) global() bool {
+	return k.address != 0 && (k.space == spaceAddress || k.space == spaceBox || k.space == spaceStrict)
+}
+
+// tracked is a pair to compare. lhsParent and rhsParent are the identities
+// of the lists or maps it is in, and index or key its place there.
+type tracked struct {
+	lhs, rhs             reflect.Value
+	lhsParent, rhsParent int
+	index                int
+	key                  interface{}
+	inMap, keyValid      bool
+	// strict compares the pair as reflect.DeepEqual does; up is the record
+	// of the pair of lists, maps or pointers it was found in, -1 for none.
+	strict bool
+	up     int
+}
+
+// record is a pair of lists, maps or pointers the tracked path compares,
+// and the record of the pair it was found in.
+type record struct {
+	lhs, rhs identity
+	up       int
+}
+
+// tracker walks both values with an explicit stack, so any depth fits. Two
+// identities found equal are joined, and a pair already joined is not
+// compared again, as union-find deep-equal algorithms do: comparing values
+// with cycles or shared parts, however they repeat, takes time close to
+// linear in the distinct parts. Joining a pair assumes it is equal; if it is
+// not, some pair inside it differs, the walk finds that pair, and the
+// result is false.
+type tracker struct {
+	resolved   map[resolveKey]resolution
+	stack      []tracked
+	ids        map[identity]int
+	parent     []int
+	self       map[int]bool
+	ordered    bool
+	pairs      map[[2]int]bool
+	asymmetric bool
+	// For orientedEquals: the identities of the two values compared, the
+	// lists and maps found inside each identity, and the key type of each
+	// non-empty map.
+	roots    [2]int
+	children [][]int
+	keyTypes []reflect.Type
+	// unequal is the session's failed pairs. records and failAt let a
+	// difference mark every pair it was found in as unequal too.
+	unequal map[[2]identity]bool
+	records []record
+	failAt  int
+}
+
+func (t *tracker) run(lhs reflect.Value, rhs reflect.Value, strict bool) bool {
+	t.roots = [2]int{-1, -1}
+	t.stack = append(t.stack, tracked{lhs: lhs, rhs: rhs, lhsParent: -1, rhsParent: -1, strict: strict, up: -1})
+	for len(t.stack) > 0 {
+		var top = t.stack[len(t.stack)-1]
+		t.stack = t.stack[:len(t.stack)-1]
+		t.failAt = top.up
+		var equal bool
+		if top.strict {
+			equal = t.strictStep(top)
+		} else {
+			equal = t.step(top)
+		}
+		if !equal {
+			t.fail()
+			return false
+		}
+	}
+	return true
+}
+
+// fail remembers, for the rest of the session, every pair of lists, maps or
+// pointers the difference just found was in: each of them is unequal too.
+func (t *tracker) fail() {
+	for at := t.failAt; at >= 0; at = t.records[at].up {
+		var rec = t.records[at]
+		if rec.lhs.global() && rec.rhs.global() {
+			if t.unequal == nil {
+				t.unequal = map[[2]identity]bool{}
+			}
+			t.unequal[[2]identity{rec.lhs, rec.rhs}] = true
+		}
+	}
+}
+
+// enter records a pair of lists, maps or pointers found in the pair up, and
+// reports false when the session already found it unequal.
+func (t *tracker) enter(lhs identity, rhs identity, up int) (int, bool) {
+	t.records = append(t.records, record{lhs, rhs, up})
+	var at = len(t.records) - 1
+	t.failAt = at
+	return at, !(lhs.global() && rhs.global() && t.unequal[[2]identity{lhs, rhs}])
+}
+
+// inline compares two list elements that hold no other values, after at
+// most one interface each, without a step of their own, so a long list of
+// scalars costs no stack entry per element. ok is false when the elements
+// need a step.
+func inline(lhs reflect.Value, rhs reflect.Value, strict bool) (equal bool, ok bool) {
+	if strict {
+		if lhs.Type() != rhs.Type() {
+			return false, true
+		}
+		if composite(lhs.Kind()) {
+			return false, false
+		}
+		return strictLeaf(lhs, rhs), true
+	}
+	if lhs.Kind() == reflect.Interface && !lhs.IsNil() {
+		lhs = lhs.Elem()
+	}
+	if rhs.Kind() == reflect.Interface && !rhs.IsNil() {
+		rhs = rhs.Elem()
+	}
+	// A nil interface holds nothing; any other composite needs a step.
+	if lhs.Kind() == reflect.Interface {
+		lhs = reflect.Value{}
+	} else if composite(lhs.Kind()) {
+		return false, false
+	}
+	if rhs.Kind() == reflect.Interface {
+		rhs = reflect.Value{}
+	} else if composite(rhs.Kind()) {
+		return false, false
+	}
+	var eq, _ = scalarEquals(numberValue(lhs), numberValue(rhs))
+	return eq, true
+}
+
+// strictStep compares one pair as reflect.DeepEqual does, pushing what it
+// holds. Pointers, slices and maps are joined by identity, as in step, and a
+// chain of pointers is followed in place.
+func (t *tracker) strictStep(p tracked) bool {
+	var lhs, rhs, up = p.lhs, p.rhs, p.up
+	for {
+		if !lhs.IsValid() || !rhs.IsValid() {
+			return lhs.IsValid() == rhs.IsValid()
+		}
+		lhs, rhs = readable(lhs), readable(rhs)
+		if lhs.Type() != rhs.Type() {
+			return false
+		}
+		switch lhs.Kind() {
+		case reflect.Interface:
+			if lhs.IsNil() || rhs.IsNil() {
+				return lhs.IsNil() == rhs.IsNil()
+			}
+			var lbox, rbox = lhs, rhs
+			lhs, rhs = lhs.Elem(), rhs.Elem()
+			// A struct or array held by value in an interface has no address,
+			// but the interface's data word and its type identify it, as
+			// node() does for arrays: shared parts are then compared once.
+			// Viewed at that word, its fields are addressable, so readable
+			// identifies interfaces in unexported fields too. Like
+			// reflect.DeepEqual, two interfaces holding the same word are
+			// still compared, as a NaN or a func is not equal to itself.
+			if lhs.Type() == rhs.Type() && (lhs.Kind() == reflect.Struct || lhs.Kind() == reflect.Array) {
+				if lw, rw := boxWord(lbox), boxWord(rbox); lw != nil && rw != nil {
+					var at, fresh = t.boxEnter(uintptr(lw), uintptr(rw), lhs.Type(), up)
+					if !fresh {
+						return at == -2
+					}
+					up = at
+					lhs, rhs = reflect.NewAt(lhs.Type(), lw).Elem(), reflect.NewAt(rhs.Type(), rw).Elem()
+				}
+			}
+			continue
+		case reflect.Ptr:
+			if lhs.Pointer() == rhs.Pointer() {
+				return true
+			}
+			var at, fresh = t.strictEnter(lhs, rhs, -1, up)
+			if !fresh {
+				return at == -2
+			}
+			lhs, rhs, up = lhs.Elem(), rhs.Elem(), at
+			continue
+		case reflect.Slice, reflect.Map:
+			if lhs.IsNil() != rhs.IsNil() || lhs.Len() != rhs.Len() {
+				return false
+			}
+			if lhs.Pointer() == rhs.Pointer() {
+				return true
+			}
+			var length = -1
+			if lhs.Kind() == reflect.Slice {
+				length = lhs.Len()
+			}
+			var at, fresh = t.strictEnter(lhs, rhs, length, up)
+			if !fresh {
+				return at == -2
+			}
+			up = at
+		}
+		break
+	}
+	if kind := lhs.Kind(); (kind == reflect.Struct || kind == reflect.Array) && !lhs.CanAddr() && lhs.CanInterface() && rhs.CanInterface() {
+		// An addressable copy lets boxWord identify the interfaces it holds,
+		// also in unexported fields.
+		var lcopy, rcopy = reflect.New(lhs.Type()).Elem(), reflect.New(rhs.Type()).Elem()
+		lcopy.Set(lhs)
+		rcopy.Set(rhs)
+		lhs, rhs = lcopy, rcopy
+	}
+	switch lhs.Kind() {
+	case reflect.Slice, reflect.Array:
+		for i := lhs.Len() - 1; i >= 0; i-- {
+			if !t.pushElement(lhs.Index(i), rhs.Index(i), true, up) {
+				return false
+			}
+		}
+		return true
+	case reflect.Struct:
+		for i := lhs.NumField() - 1; i >= 0; i-- {
+			if !t.pushElement(lhs.Field(i), rhs.Field(i), true, up) {
+				return false
+			}
+		}
+		return true
+	case reflect.Map:
+		var iter = lhs.MapRange()
+		for iter.Next() {
+			var rv = rhs.MapIndex(iter.Key())
+			if !rv.IsValid() || !t.pushElement(iter.Value(), rv, true, up) {
+				return false
+			}
+		}
+		return true
+	}
+	return strictLeaf(lhs, rhs)
+}
+
+// strictEnter joins a pair of pointers, slices or maps by identity. fresh is
+// false when the pair needs no more work: at is -2 when it was already
+// joined (equal so far), and the failing record when the session found it
+// unequal.
+func (t *tracker) strictEnter(lhs reflect.Value, rhs reflect.Value, length int, up int) (at int, fresh bool) {
+	var lkey = identity{space: spaceStrict, address: lhs.Pointer(), typ: lhs.Type(), length: length}
+	var rkey = identity{space: spaceStrict, address: rhs.Pointer(), typ: rhs.Type(), length: length}
+	var ok bool
+	if at, ok = t.enter(lkey, rkey, up); !ok {
+		return at, false
+	}
+	if t.joined(t.strictID(lkey), t.strictID(rkey)) {
+		return -2, false
+	}
+	return at, true
+}
+
+// readable is v, readable with Interface also when it was reached through an
+// unexported field, so the interfaces and maps below it get an identity.
+func readable(v reflect.Value) reflect.Value {
+	if v.CanAddr() && !v.CanInterface() {
+		return reflect.NewAt(v.Type(), unsafe.Pointer(v.UnsafeAddr())).Elem()
+	}
+	return v
+}
+
+// boxWord is the data word of the interface box when it points to the value
+// it holds, nil when the value is stored in the word itself (a value no
+// larger than a pointer), which then has no identity of its own, or when the
+// box can be neither addressed nor read.
+func boxWord(box reflect.Value) unsafe.Pointer {
+	if box.Elem().Type().Size() <= unsafe.Sizeof(uintptr(0)) {
+		return nil
+	}
+	if box.CanAddr() {
+		return (*[2]unsafe.Pointer)(unsafe.Pointer(box.UnsafeAddr()))[1]
+	}
+	if !box.CanInterface() {
+		return nil
+	}
+	var boxed = box.Interface()
+	return (*[2]unsafe.Pointer)(unsafe.Pointer(&boxed))[1]
+}
+
+// boxEnter is strictEnter for a struct or array held by value in an
+// interface, identified by the interface's data word and its type.
+func (t *tracker) boxEnter(lhs uintptr, rhs uintptr, typ reflect.Type, up int) (at int, fresh bool) {
+	var lkey = identity{space: spaceBox, address: lhs, typ: typ, length: -2}
+	var rkey = identity{space: spaceBox, address: rhs, typ: typ, length: -2}
+	var ok bool
+	if at, ok = t.enter(lkey, rkey, up); !ok {
+		return at, false
+	}
+	if t.joined(t.strictID(lkey), t.strictID(rkey)) {
+		return -2, false
+	}
+	return at, true
+}
+
+func (t *tracker) strictID(key identity) int {
+	if id, ok := t.ids[key]; ok {
+		return id
+	}
+	if t.ids == nil {
+		t.ids = map[identity]int{}
+	}
+	var id = t.fresh()
+	t.ids[key] = id
+	return id
+}
+
+// pushElement compares a pair inline when it can, and pushes it otherwise;
+// it reports false on an inline difference.
+func (t *tracker) pushElement(lhs reflect.Value, rhs reflect.Value, strict bool, up int) bool {
+	if equal, ok := inline(lhs, rhs, strict); ok {
+		return equal
+	}
+	t.stack = append(t.stack, tracked{lhs: lhs, rhs: rhs, lhsParent: -1, rhsParent: -1, strict: strict, up: up})
+	return true
+}
+
+// step compares one pair, pushing its elements when they decide.
+func (t *tracker) step(p tracked) bool {
+	var l, r resolution
+	l, t.resolved = resolve(p.lhs, t.resolved)
+	r, t.resolved = resolve(p.rhs, t.resolved)
+	var lhs, rhs = l.value, r.value
+	var equal, kind = scalarEquals(lhs, rhs)
+	if kind == pairDecided {
+		return equal
+	}
+	if kind == pairStrict {
+		return t.strictStep(tracked{lhs: lhs, rhs: rhs, strict: true, up: p.up})
+	}
+	var lid, lkey = t.node(lhs, l.box, p.lhs, p.lhsParent, p)
+	var rid, rkey = t.node(rhs, r.box, p.rhs, p.rhsParent, p)
+	if p.lhsParent < 0 {
+		t.roots = [2]int{lid, rid}
+	} else {
+		t.children[p.lhsParent] = append(t.children[p.lhsParent], lid)
+		t.children[p.rhsParent] = append(t.children[p.rhsParent], rid)
+	}
+	var at, fresh = t.enter(lkey, rkey, p.up)
+	if !fresh {
+		return false
+	}
+	if t.joined(lid, rid) {
+		return true
+	}
+	if kind == pairList {
+		if lhs.Kind() == reflect.Slice && rhs.Kind() == reflect.Slice {
+			if l, ok := lhs.Interface().([]interface{}); ok {
+				if r, ok := rhs.Interface().([]interface{}); ok {
+					return t.pushElements(l, r, lid, rid, at)
+				}
+			}
+		}
+		for i := lhs.Len() - 1; i >= 0; i-- {
+			var le, re = lhs.Index(i), rhs.Index(i)
+			if equal, ok := inline(le, re, false); ok {
+				if !equal {
+					return false
+				}
+				continue
+			}
+			t.stack = append(t.stack, tracked{lhs: le, rhs: re, lhsParent: lid, rhsParent: rid, index: i, up: at})
+		}
+		return true
+	}
+	if lhs.Type().Key() != rhs.Type().Key() {
+		t.asymmetric = true
+	}
+	var iter = lhs.MapRange()
+	for iter.Next() {
+		var rv, ok = mapValue(rhs, iter.Key())
+		if !ok {
+			return false
+		}
+		var next = tracked{lhs: iter.Value(), rhs: rv, lhsParent: lid, rhsParent: rid, inMap: true, up: at}
+		if k := iter.Key(); k.CanInterface() {
+			next.key, next.keyValid = k.Interface(), true
+		}
+		t.stack = append(t.stack, next)
+	}
+	return true
+}
+
+// pushElements is step's loop over two lists of the type audience values
+// decode to: an element pair that holds no other values is compared at
+// once, as directEquals does, and only the others are pushed.
+func (t *tracker) pushElements(lhs []interface{}, rhs []interface{}, lid int, rid int, at int) bool {
+	for i := len(lhs) - 1; i >= 0; i-- {
+		var le, re = lhs[i], rhs[i]
+		if equal, ok := leafEquals(le, re); ok {
+			if !equal {
+				return false
+			}
+			continue
+		}
+		t.stack = append(t.stack, tracked{lhs: reflect.ValueOf(lhs).Index(i), rhs: reflect.ValueOf(rhs).Index(i),
+			lhsParent: lid, rhsParent: rid, index: i, up: at})
+	}
+	return true
+}
+
+// leaf reports whether v, an element of an audience list, holds no other
+// values.
+func leaf(v interface{}) bool {
+	switch v.(type) {
+	case nil, string, float64, bool, int, int64, json.Number:
+		return true
+	}
+	return false
+}
+
+// leafEquals compares two audience list elements in place when each is a
+// leaf, or a list of up to leafListLength leaves: such a list cannot be part
+// of a cycle or share parts that matter, so it needs no identity. ok is
+// false when the elements need a step.
+func leafEquals(lhs interface{}, rhs interface{}) (equal bool, ok bool) {
+	if leaf(lhs) && leaf(rhs) {
+		var budget = 2
+		return directEquals(reflect.ValueOf(lhs), reflect.ValueOf(rhs), &budget, 0), true
+	}
+	var l, lok = lhs.([]interface{})
+	var r, rok = rhs.([]interface{})
+	if !lok || !rok || len(l) > leafListLength {
+		return false, false
+	}
+	if len(l) != len(r) {
+		return false, true
+	}
+	for i := range l {
+		if !leaf(l[i]) || !leaf(r[i]) {
+			return false, false
+		}
+	}
+	var budget = 2*len(l) + 2
+	return directEqualsElements(l, r, &budget, 0), true
+}
+
+// leafListLength is the longest list of leaves leafEquals compares in place.
+const leafListLength = 64
+
+// node is the identity of the list or map v, reached from source; box is
+// the interface that holds v, and parent the identity of the list or map
+// source is in.
+func (t *tracker) node(v reflect.Value, box reflect.Value, source reflect.Value, parent int, p tracked) (int, identity) {
+	var key = identity{typ: v.Type(), length: -1}
+	if v.Kind() != reflect.Map {
+		key.length = v.Len()
+	}
+	var indirect = source.Kind() == reflect.Interface || source.Kind() == reflect.Ptr
+	switch {
+	case v.Kind() != reflect.Array:
+		key.space, key.address = spaceAddress, v.Pointer()
+		if key.address == 0 {
+			return t.fresh(), identity{}
+		}
+	case v.CanAddr():
+		key.space, key.address = spaceAddress, v.UnsafeAddr()
+	case box.IsValid() && box.CanInterface():
+		// The interface holds an immutable copy of the array, or the array
+		// itself when it fits in the word: a word and a type always mean
+		// the same value.
+		var boxed = box.Interface()
+		key.space, key.address = spaceBox, uintptr((*[2]unsafe.Pointer)(unsafe.Pointer(&boxed))[1])
+	case indirect || parent < 0:
+		return t.fresh(), identity{}
+	case p.inMap:
+		if !p.keyValid {
+			return t.fresh(), identity{}
+		}
+		key.space, key.parent, key.key = spaceMapValue, parent, p.key
+	default:
+		key.space, key.parent, key.index = spaceElement, parent, p.index
+	}
+	if id, ok := t.ids[key]; ok {
+		return id, key
+	}
+	if t.ids == nil {
+		t.ids = map[identity]int{}
+	}
+	var id = t.fresh()
+	t.ids[key] = id
+	if v.Kind() == reflect.Map && v.Len() > 0 {
+		t.keyTypes[id] = v.Type().Key()
+	}
+	return id, key
+}
+
+func (t *tracker) fresh() int {
+	var id = len(t.parent)
+	t.parent = append(t.parent, id)
+	t.children = append(t.children, nil)
+	t.keyTypes = append(t.keyTypes, nil)
+	return id
+}
+
+func (t *tracker) find(id int) int {
+	for t.parent[id] != id {
+		t.parent[id] = t.parent[t.parent[id]]
+		id = t.parent[id]
+	}
+	return id
+}
+
+// joined reports whether l and r were already joined, joining them if not.
+// A value is compared with itself once.
+func (t *tracker) joined(l int, r int) bool {
+	if t.ordered {
+		var key = [2]int{l, r}
+		if t.pairs[key] {
+			return true
+		}
+		if t.pairs == nil {
+			t.pairs = map[[2]int]bool{}
+		}
+		t.pairs[key] = true
+		return false
+	}
+	if l == r {
+		if t.self[l] {
+			return true
+		}
+		if t.self == nil {
+			t.self = map[int]bool{}
+		}
+		t.self[l] = true
+		return false
+	}
+	var lr, rr = t.find(l), t.find(r)
+	if lr == rr {
+		return true
+	}
+	t.parent[lr] = rr
+	return false
 }

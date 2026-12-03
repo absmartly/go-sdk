@@ -24,6 +24,10 @@ var Operators = map[string]eval.Operator{
 	"in": operators.BinaryOperator{
 		BinaryOp: operators.InOperator{},
 	},
+	// contains is an alias of in, haystack first.
+	"contains": operators.BinaryOperator{
+		BinaryOp: operators.InOperator{},
+	},
 	"match": operators.BinaryOperator{
 		BinaryOp: operators.MatchOperator{},
 	},

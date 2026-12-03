@@ -15,7 +15,7 @@ type BooleanCombinator struct {
 
 func (v BooleanCombinator) Evaluate(evaluator eval.Evaluator, args interface{}) interface{} {
 	var rt = reflect.TypeOf(args)
-	if rt.Kind() == reflect.Slice || rt.Kind() == reflect.Array {
+	if rt != nil && (rt.Kind() == reflect.Slice || rt.Kind() == reflect.Array) {
 		var values = reflect.ValueOf(args)
 		elemSlice := reflect.MakeSlice(reflect.SliceOf(rt), 0, values.Len())
 		for i := 0; i < values.Len(); i++ {

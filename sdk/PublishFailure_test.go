@@ -17,6 +17,8 @@ type heldPublisher struct {
 	mu      sync.Mutex
 	events  []jsonmodels.PublishEvent
 	settles []future.SetResultFunc
+	// called is closed and replaced at each call, so a test can wait for one.
+	called chan struct{}
 }
 
 func (p *heldPublisher) Publish(context Context, event jsonmodels.PublishEvent) *future.Future {
@@ -24,8 +26,36 @@ func (p *heldPublisher) Publish(context Context, event jsonmodels.PublishEvent) 
 	p.mu.Lock()
 	p.events = append(p.events, event)
 	p.settles = append(p.settles, done)
+	if p.called != nil {
+		close(p.called)
+	}
+	p.called = make(chan struct{})
 	p.mu.Unlock()
 	return result
+}
+
+// awaitCall waits until call i has been made, or fails after d.
+func (p *heldPublisher) awaitCall(t *testing.T, i int, d time.Duration) bool {
+	t.Helper()
+	var timeout = time.After(d)
+	for {
+		p.mu.Lock()
+		if len(p.events) > i {
+			p.mu.Unlock()
+			return true
+		}
+		if p.called == nil {
+			p.called = make(chan struct{})
+		}
+		var called = p.called
+		p.mu.Unlock()
+		select {
+		case <-called:
+		case <-timeout:
+			t.Errorf("publisher call %d never made", i)
+			return false
+		}
+	}
 }
 
 func (p *heldPublisher) calls() int {
