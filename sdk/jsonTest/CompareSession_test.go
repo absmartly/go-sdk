@@ -517,3 +517,78 @@ func TestMembershipRepeatsOfALongScalarList(t *testing.T) {
 		assert(false, jsonexpr.EvaluateBooleanExpr(membershipExpr("in"), map[string]interface{}{"h": haystack, "n": []interface{}{needle}}), t)
 	})
 }
+
+type sharedPair struct{ A, B interface{} }
+type hiddenPair struct{ a, b interface{} }
+
+// Structs and arrays held in interfaces have no address of their own: a
+// value whose fields, exported or not, share one such part, n levels down,
+// compares in time linear in n, not 2^n, also past the direct path.
+func TestCompareSharedStructsAndArrays(t *testing.T) {
+	var shapes = map[string]func(interface{}) interface{}{
+		"struct":          func(v interface{}) interface{} { return sharedPair{A: v, B: v} },
+		"array":           func(v interface{}) interface{} { return sharedPair{A: [2]interface{}{v, v}} },
+		"unexported":      func(v interface{}) interface{} { return hiddenPair{a: v, b: v} },
+		"unexportedArray": func(v interface{}) interface{} { return hiddenPair{a: [2]interface{}{v, v}} },
+	}
+	var evaluator = eval.Evaluator{}
+	for name, wrap := range shapes {
+		var shared = func(n int) interface{} {
+			var v interface{} = "leaf"
+			for i := 0; i < n; i++ {
+				v = wrap(v)
+			}
+			return v
+		}
+		for _, n := range []int{26, 40} {
+			withinBound(t, name, time.Second, func() {
+				assert(0, evaluator.Compare(reflect.ValueOf(shared(n)), reflect.ValueOf(shared(n))), t)
+				assert(0, evaluator.Compare(reflect.ValueOf(trackedDepth(shared(n))), reflect.ValueOf(trackedDepth(shared(n)))), t)
+			})
+		}
+	}
+}
+
+// A membership test whose list repeats one deep candidate remembers, past
+// the direct path, that the candidate is unequal: 4,000 repeats of a
+// 20,000-level candidate would otherwise be 8e7 steps.
+func TestMembershipRepeatsOfOneDeepCandidate(t *testing.T) {
+	var deep = func(leaf float64) interface{} {
+		var v interface{} = leaf
+		for i := 0; i < 20000; i++ {
+			v = []interface{}{v}
+		}
+		return v
+	}
+	var candidate = deep(1)
+	var haystack = make([]interface{}, 4000)
+	for i := range haystack {
+		haystack[i] = candidate
+	}
+	var needle = deep(2)
+	for _, op := range []string{"in", "contains"} {
+		withinBound(t, op, time.Second, func() {
+			assert(false, jsonexpr.EvaluateBooleanExpr(membershipExpr(op), map[string]interface{}{"h": haystack, "n": needle}), t)
+		})
+	}
+}
+
+type withFunc struct{ F func() }
+
+// Like reflect.DeepEqual, structs holding the same non-nil func are unequal,
+// and structs holding nil funcs are equal, on both paths.
+func TestCompareStructsHoldingFuncs(t *testing.T) {
+	var f = func() {}
+	var evaluator = eval.Evaluator{}
+	for _, c := range []struct {
+		lhs, rhs interface{}
+		want     interface{}
+	}{
+		{withFunc{f}, withFunc{f}, nil},
+		{withFunc{}, withFunc{}, 0},
+		{withFunc{f}, withFunc{}, nil},
+	} {
+		assert(c.want, evaluator.Compare(reflect.ValueOf([]interface{}{c.lhs}), reflect.ValueOf([]interface{}{c.rhs})), t)
+		assert(c.want, evaluator.Compare(reflect.ValueOf(trackedDepth(c.lhs)), reflect.ValueOf(trackedDepth(c.rhs))), t)
+	}
+}

@@ -267,6 +267,7 @@ func toFloat(v reflect.Value) (float64, bool) {
 const (
 	sessionBudget = 1 << 21
 	directDepth   = 1 << 12
+	strictBudget  = 1 << 10
 )
 
 // session is the state of one Compare, or of the comparisons the in operator
@@ -331,10 +332,17 @@ func (s *session) deepEquals(lhs reflect.Value, rhs reflect.Value) bool {
 // nesting cannot overflow the stack or take super-linear time.
 func (s *session) strictEquals(lhs reflect.Value, rhs reflect.Value) bool {
 	if s.budget > 0 {
+		// reflect.DeepEqual, which v1.4.0 used here, remembers what it visits
+		// from the start, so shared parts never cost it more than once: the
+		// strict direct path hands over after strictBudget steps.
 		var budget = s.budget
+		if budget > strictBudget {
+			budget = strictBudget
+		}
+		var spent = budget
 		var equal = directStrict(lhs, rhs, &budget, 0)
 		if budget >= 0 {
-			s.budget = budget
+			s.budget -= spent - budget
 			return equal
 		}
 	}
@@ -928,7 +936,23 @@ func (t *tracker) strictStep(p tracked) bool {
 			if lhs.IsNil() || rhs.IsNil() {
 				return lhs.IsNil() == rhs.IsNil()
 			}
+			var lbox, rbox = lhs, rhs
 			lhs, rhs = lhs.Elem(), rhs.Elem()
+			// A struct or array held by value in an interface has no address,
+			// but the interface's data word and its type identify it, as
+			// node() does for arrays: shared parts are then compared once.
+			// Viewed at that word, its fields are addressable, so interfaces
+			// in unexported fields are identified too.
+			if lhs.Type() == rhs.Type() && (lhs.Kind() == reflect.Struct || lhs.Kind() == reflect.Array) {
+				if lw, rw := boxWord(lbox), boxWord(rbox); lw != nil && rw != nil {
+					var at, fresh = t.boxEnter(uintptr(lw), uintptr(rw), lhs.Type(), up)
+					if !fresh {
+						return at == -2
+					}
+					up = at
+					lhs, rhs = reflect.NewAt(lhs.Type(), lw).Elem(), reflect.NewAt(rhs.Type(), rw).Elem()
+				}
+			}
 			continue
 		case reflect.Ptr:
 			if lhs.Pointer() == rhs.Pointer() {
@@ -958,6 +982,14 @@ func (t *tracker) strictStep(p tracked) bool {
 			up = at
 		}
 		break
+	}
+	if kind := lhs.Kind(); (kind == reflect.Struct || kind == reflect.Array) && !lhs.CanAddr() && lhs.CanInterface() && rhs.CanInterface() {
+		// An addressable copy lets boxWord identify the interfaces it holds,
+		// also in unexported fields.
+		var lcopy, rcopy = reflect.New(lhs.Type()).Elem(), reflect.New(rhs.Type()).Elem()
+		lcopy.Set(lhs)
+		rcopy.Set(rhs)
+		lhs, rhs = lcopy, rcopy
 	}
 	switch lhs.Kind() {
 	case reflect.Slice, reflect.Array:
@@ -999,6 +1031,39 @@ func (t *tracker) strictEnter(lhs reflect.Value, rhs reflect.Value, length int, 
 		return at, false
 	}
 	if t.joined(t.strictID(lkey), t.strictID(rkey)) {
+		return -2, false
+	}
+	return at, true
+}
+
+// boxWord is the data word of the interface box when it points to the value
+// it holds, nil when the value is stored in the word itself (a value no
+// larger than a pointer), which then has no identity of its own, or when the
+// box can be neither addressed nor read.
+func boxWord(box reflect.Value) unsafe.Pointer {
+	if box.Elem().Type().Size() <= unsafe.Sizeof(uintptr(0)) {
+		return nil
+	}
+	if box.CanAddr() {
+		return (*[2]unsafe.Pointer)(unsafe.Pointer(box.UnsafeAddr()))[1]
+	}
+	if !box.CanInterface() {
+		return nil
+	}
+	var boxed = box.Interface()
+	return (*[2]unsafe.Pointer)(unsafe.Pointer(&boxed))[1]
+}
+
+// boxEnter is strictEnter for a struct or array held by value in an
+// interface, identified by the interface's data word and its type.
+func (t *tracker) boxEnter(lhs uintptr, rhs uintptr, typ reflect.Type, up int) (at int, fresh bool) {
+	var lkey = identity{space: spaceBox, address: lhs, typ: typ, length: -2}
+	var rkey = identity{space: spaceBox, address: rhs, typ: typ, length: -2}
+	var ok bool
+	if at, ok = t.enter(lkey, rkey, up); !ok {
+		return at, false
+	}
+	if lhs == rhs || t.joined(t.strictID(lkey), t.strictID(rkey)) {
 		return -2, false
 	}
 	return at, true
