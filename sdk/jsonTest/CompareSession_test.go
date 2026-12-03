@@ -498,3 +498,22 @@ func TestCompareShortListsOnTheTrackedPath(t *testing.T) {
 	other[1999] = long(2)
 	assert(nil, evaluator.Compare(reflect.ValueOf(trackedDepth(many)), reflect.ValueOf(trackedDepth(other))), t)
 }
+
+// A long list of scalars is tracked, not compared in place, so a membership
+// test that meets it many times remembers the difference it found.
+func TestMembershipRepeatsOfALongScalarList(t *testing.T) {
+	const n = 4000
+	var candidate = make([]interface{}, n)
+	for i := range candidate {
+		candidate[i] = float64(i)
+	}
+	var needle = append([]interface{}(nil), candidate...)
+	needle[n-1] = -1.0
+	var haystack = make([]interface{}, 80000)
+	for i := range haystack {
+		haystack[i] = []interface{}{candidate}
+	}
+	withinBound(t, "repeats", 5*time.Second, func() {
+		assert(false, jsonexpr.EvaluateBooleanExpr(membershipExpr("in"), map[string]interface{}{"h": haystack, "n": []interface{}{needle}}), t)
+	})
+}
