@@ -551,19 +551,37 @@ type strictVisit struct {
 // this comparison once the state remembers pairs, and records it otherwise.
 // A pair entered before is either still being compared or compared equal,
 // as a difference ends the comparison, so it is taken as equal, as
-// reflect.DeepEqual takes it.
-func (st *strictState) seen(key strictVisit) bool {
-	if st.steps--; st.steps >= 0 || key.lhs == 0 || key.rhs == 0 {
-		return false
+// reflect.DeepEqual takes it. ok is false when the state remembers pairs
+// and the pair has no identity (a value without an address reached through
+// an unexported field): the tracked path, which copies such values, takes
+// over.
+func (st *strictState) seen(key strictVisit) (seen bool, ok bool) {
+	if st.steps--; st.steps >= 0 {
+		return false, true
+	}
+	if key.lhs == 0 || key.rhs == 0 {
+		return false, false
 	}
 	if st.visited[key] {
-		return true
+		return true, true
 	}
 	if st.visited == nil {
 		st.visited = map[strictVisit]bool{}
 	}
 	st.visited[key] = true
-	return false
+	return false, true
+}
+
+// visit is seen for directStrict: it reports whether the pair needs no more
+// work, with equal its result, and spends the budget when the tracked path
+// must take over.
+func (st *strictState) visit(key strictVisit, budget *int) (done bool, equal bool) {
+	var seen, ok = st.seen(key)
+	if !ok {
+		*budget = -1
+		return true, false
+	}
+	return seen, seen
 }
 
 // directStrict is reflect.DeepEqual on the direct path: the same results,
@@ -590,8 +608,8 @@ func directStrict(lhs reflect.Value, rhs reflect.Value, budget *int, st *strictS
 		var lbox, rbox = lhs, rhs
 		lhs, rhs = lhs.Elem(), rhs.Elem()
 		if k := lhs.Kind(); k == reflect.Struct || k == reflect.Array {
-			if st.seen(strictVisit{uintptr(boxWord(lbox)), uintptr(boxWord(rbox)), lhs.Type(), -2}) {
-				return true
+			if done, equal := st.visit(strictVisit{uintptr(boxWord(lbox)), uintptr(boxWord(rbox)), lhs.Type(), -2}, budget); done {
+				return equal
 			}
 		}
 		return directStrict(lhs, rhs, budget, st, depth+1)
@@ -599,8 +617,8 @@ func directStrict(lhs reflect.Value, rhs reflect.Value, budget *int, st *strictS
 		if lhs.Pointer() == rhs.Pointer() {
 			return true
 		}
-		if st.seen(strictVisit{lhs.Pointer(), rhs.Pointer(), lhs.Type(), -1}) {
-			return true
+		if done, equal := st.visit(strictVisit{lhs.Pointer(), rhs.Pointer(), lhs.Type(), -1}, budget); done {
+			return equal
 		}
 		return directStrict(lhs.Elem(), rhs.Elem(), budget, st, depth+1)
 	case reflect.Slice:
@@ -610,8 +628,10 @@ func directStrict(lhs reflect.Value, rhs reflect.Value, budget *int, st *strictS
 		if lhs.Pointer() == rhs.Pointer() {
 			return true
 		}
-		if composite(lhs.Type().Elem().Kind()) && st.seen(strictVisit{lhs.Pointer(), rhs.Pointer(), lhs.Type(), lhs.Len()}) {
-			return true
+		if composite(lhs.Type().Elem().Kind()) {
+			if done, equal := st.visit(strictVisit{lhs.Pointer(), rhs.Pointer(), lhs.Type(), lhs.Len()}, budget); done {
+				return equal
+			}
 		}
 		fallthrough
 	case reflect.Array:
@@ -645,8 +665,8 @@ func directStrict(lhs reflect.Value, rhs reflect.Value, budget *int, st *strictS
 		if lhs.Pointer() == rhs.Pointer() {
 			return true
 		}
-		if st.seen(strictVisit{lhs.Pointer(), rhs.Pointer(), lhs.Type(), -1}) {
-			return true
+		if done, equal := st.visit(strictVisit{lhs.Pointer(), rhs.Pointer(), lhs.Type(), -1}, budget); done {
+			return equal
 		}
 		var iter = lhs.MapRange()
 		for iter.Next() {

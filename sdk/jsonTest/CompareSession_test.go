@@ -589,10 +589,10 @@ func TestCompareSharedStructsAndArrays(t *testing.T) {
 			return hiddenPairs{m: map[string]hiddenPair{"k": {a: v, b: v}}}
 		},
 	}
-	for name, holder := range holders {
+	for _, name := range []string{"unexportedMap", "mapInUnexportedField"} {
 		shapes[name] = func(v interface{}) interface{} { return hiddenPair{a: v, b: v} }
 		shapes[name+"Array"] = func(v interface{}) interface{} { return hiddenPair{a: [2]interface{}{v, v}} }
-		holders[name+"Array"] = holder
+		holders[name+"Array"] = holders[name]
 	}
 	var evaluator = eval.Evaluator{}
 	for name, wrap := range shapes {
@@ -763,6 +763,16 @@ func TestCompareTypedScalarListsInStructs(t *testing.T) {
 	assert(nil, evaluator.Compare(reflect.ValueOf(nan), reflect.ValueOf(nan)), t)
 }
 
+type sliceNode struct {
+	L, R []sliceNode
+	V    string
+}
+
+type mapNode struct {
+	L, R map[string]mapNode
+	V    string
+}
+
 type sharedNode struct {
 	L, R *sharedNode
 	V    interface{}
@@ -787,8 +797,33 @@ func TestCompareSharedGoValuesRepeatedly(t *testing.T) {
 		}
 		return v
 	}
+	var slices = func() interface{} {
+		var v = sliceNode{V: "leaf"}
+		for i := 0; i < 30; i++ {
+			var s = []sliceNode{v}
+			v = sliceNode{L: s, R: s}
+		}
+		return v
+	}
+	var maps = func() interface{} {
+		var v = mapNode{V: "leaf"}
+		for i := 0; i < 30; i++ {
+			var m = map[string]mapNode{"k": v}
+			v = mapNode{L: m, R: m}
+		}
+		return v
+	}
+	// Below a map in an unexported field, nothing has an identity: the
+	// tracked path takes over.
+	var hidden = func() interface{} {
+		var v interface{} = "leaf"
+		for i := 0; i < 30; i++ {
+			v = hiddenPair{a: [2]interface{}{v, v}}
+		}
+		return hiddenMap{m: map[string]interface{}{"k": v}}
+	}
 	var evaluator = eval.Evaluator{}
-	for name, build := range map[string]func() interface{}{"pointers": pointers, "fields": fields} {
+	for name, build := range map[string]func() interface{}{"pointers": pointers, "fields": fields, "slices": slices, "maps": maps, "hidden": hidden} {
 		for _, inList := range []bool{false, true} {
 			var l, r = build(), build()
 			if inList {
