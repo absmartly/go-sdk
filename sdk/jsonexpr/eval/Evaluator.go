@@ -193,6 +193,9 @@ func (e Evaluator) ExtractVar(path string) interface{} {
 					value = tmp.Interface()
 				}
 			}
+		} else if m, ok := target.(map[string]interface{}); ok {
+			// The map decoded JSON gives, read without reflection.
+			value = m[frags[i]]
 		} else if tp.Kind() == reflect.Map {
 			// A path segment is a string: MapIndex panics on a map whose keys
 			// cannot hold one, so such a map has no value at that path.

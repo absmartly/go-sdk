@@ -29,6 +29,29 @@ func TestExtractVarMapKeyTypes(t *testing.T) {
 	assert(nil, evaluator.ExtractVar("strings/Beta"), t)
 }
 
+// Decoded JSON maps are read directly, with v1.4.0's results: zero values
+// are kept, a nil value or a missing key has none.
+func TestExtractVarFromDecodedJSONMaps(t *testing.T) {
+	var nilMap map[string]interface{}
+	var vars = map[string]interface{}{
+		"zero": 0.0, "empty": "", "no": false, "null": nil, "nilMap": nilMap,
+		"m": map[string]interface{}{"a": 0.0, "b": nil, "c": map[string]interface{}{}},
+	}
+	var evaluator = eval.Evaluator{Vars: vars}
+	assert(0.0, evaluator.ExtractVar("zero"), t)
+	assert("", evaluator.ExtractVar("empty"), t)
+	assert(false, evaluator.ExtractVar("no"), t)
+	assert(nil, evaluator.ExtractVar("null"), t)
+	assert(nilMap, evaluator.ExtractVar("nilMap"), t)
+	assert(nil, evaluator.ExtractVar("nilMap/x"), t)
+	assert(0.0, evaluator.ExtractVar("m/a"), t)
+	assert(nil, evaluator.ExtractVar("m/b"), t)
+	assert(map[string]interface{}{}, evaluator.ExtractVar("m/c"), t)
+	assert(nil, evaluator.ExtractVar("m/c/x"), t)
+	assert(nil, evaluator.ExtractVar("missing"), t)
+	assert(nil, evaluator.ExtractVar("zero/x"), t)
+}
+
 func TestExtractVarListIndexBounds(t *testing.T) {
 	var evaluator = eval.Evaluator{Vars: map[string]interface{}{"groups": []string{"beta", "gamma"}}}
 	assert("beta", evaluator.ExtractVar("groups/0"), t)
