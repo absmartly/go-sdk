@@ -688,7 +688,7 @@ func sameAddressPair(left bool) interface{} {
 }
 
 // pairArray is n levels of a two-element array, held by value, of the same
-// value one level down: the smallest array recorded by its box.
+// value one level down, two words wide.
 func pairArray(n int) interface{} {
 	var value interface{} = "leaf"
 	for i := 0; i < n; i++ {

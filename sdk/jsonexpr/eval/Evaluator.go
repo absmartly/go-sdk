@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"unsafe"
+
+	"github.com/absmartly/go-sdk/sdk/jsonexpr/internal/membership"
 )
 
 type Evaluator struct {
@@ -32,6 +34,12 @@ func (e Evaluator) Evaluate(expr reflect.Value) interface{} {
 }
 
 func (e Evaluator) Compare(lhs reflect.Value, rhs reflect.Value) interface{} {
+	var s = session{budget: sessionBudget}
+	return e.compare(lhs, rhs, &s)
+}
+
+// compare is Compare within session s.
+func (e Evaluator) compare(lhs reflect.Value, rhs reflect.Value, s *session) interface{} {
 	if lhs.IsValid() && rhs.IsValid() {
 		if lhs.IsZero() && rhs.IsZero() {
 			return 0
@@ -72,8 +80,8 @@ func (e Evaluator) Compare(lhs reflect.Value, rhs reflect.Value) interface{} {
 		}
 	}
 
-	if isCollection(lhs) && isCollection(rhs) {
-		if deepEquals(lhs, rhs) {
+	if s.isCollection(lhs) && s.isCollection(rhs) {
+		if s.deepEquals(lhs, rhs) {
 			return 0
 		}
 		return nil
@@ -233,54 +241,8 @@ func numberValue(x reflect.Value) reflect.Value {
 	return x
 }
 
-// maxDepth is how many pointers or interfaces unwrap follows before it
-// starts checking for a chain that loops back on itself.
-const maxDepth = 64
-
-// unwrap follows pointers and interfaces to the value they hold. A nil one
-// gives the zero Value. A chain that loops back on itself (a pointer to
-// itself) gives the pointer at which the loop is found, so it is not taken
-// for nil.
-func unwrap(v reflect.Value) reflect.Value {
-	return unwrapMemo(v, nil)
-}
-
-// unwrapMemo shares resolved pointer chains within one comparison. Entries
-// are installed while following a chain, so a cycle returns its pointer,
-// rather than being mistaken for nil.
-func unwrapMemo(v reflect.Value, memo *map[reflect.Value]reflect.Value) reflect.Value {
-	var path []reflect.Value
-	var local map[reflect.Value]reflect.Value
-	for depth := 0; v.IsValid() && (v.Kind() == reflect.Interface || v.Kind() == reflect.Ptr); depth++ {
-		if v.IsNil() {
-			v = reflect.Value{}
-			break
-		}
-		if v.Kind() == reflect.Ptr && (memo != nil || depth >= maxDepth) {
-			if memo == nil {
-				memo = &local
-			}
-			if *memo == nil {
-				*memo = make(map[reflect.Value]reflect.Value)
-			}
-			if resolved, ok := (*memo)[v]; ok {
-				v = resolved
-				break
-			}
-			(*memo)[v] = v
-			path = append(path, v)
-		}
-		v = v.Elem()
-	}
-	for _, pointer := range path {
-		(*memo)[pointer] = v
-	}
-	return v
-}
-
-func isCollection(v reflect.Value) bool {
-	v = unwrap(v)
-	return v.IsValid() && (v.Kind() == reflect.Slice || v.Kind() == reflect.Array || v.Kind() == reflect.Map)
+func collectionKind(v reflect.Value) bool {
+	return v.Kind() == reflect.Slice || v.Kind() == reflect.Array || v.Kind() == reflect.Map
 }
 
 func toFloat(v reflect.Value) (float64, bool) {
@@ -295,210 +257,98 @@ func toFloat(v reflect.Value) (float64, bool) {
 	return 0, false
 }
 
-// visit is a pair of pointers, slices, maps or arrays being compared, as
-// reflect.DeepEqual records them.
-type visit struct {
-	lhs, rhs         uintptr
-	length           int
-	lhsType, rhsType reflect.Type
+// sessionBudget is how many steps the comparisons of one session take on the
+// direct path, which keeps no state: ordinary audience values compare there
+// as in v1.4.0, without allocating. A session that needs more, such as one
+// comparing values with cycles or many shared parts, continues on the
+// tracked path.
+const sessionBudget = 1 << 14
+
+// session is the state of one Compare, or of the comparisons the in operator
+// makes between its needle and each element of a list.
+type session struct {
+	budget   int
+	resolved map[resolveKey]resolution
 }
 
-// deepEquals records the pairs it compares once a comparison is trackDepth
-// deep or has taken trackSteps steps. Smaller comparisons, all ordinary
-// audience values, record nothing and so allocate nothing.
-const (
-	trackDepth = 8
-	trackSteps = 256
-)
-
-// comparison is the state of one deepEquals call.
-type comparison struct {
-	depth     int
-	steps     int
-	visited   map[visit]bool
-	resolved  map[reflect.Value]reflect.Value
-	addresses map[reflect.Value]uintptr
-}
-
-func (c *comparison) tracking() bool {
-	return c.depth >= trackDepth || c.steps >= trackSteps
-}
-
-// seen reports whether the pair v was already compared, recording it if not.
-// A pair compared again is either a cycle, or shared data whose first
-// comparison decides the result, so it counts as equal: this ends cyclic
-// values and keeps shared ones linear.
-func (c *comparison) seen(v visit) bool {
-	if v.lhs == 0 || v.rhs == 0 {
+func init() {
+	membership.Contains = func(list reflect.Value, needle reflect.Value) bool {
+		var e Evaluator
+		var s = session{budget: sessionBudget}
+		for i := 0; i < list.Len(); i++ {
+			var result = e.compare(reflect.ValueOf(list.Index(i).Interface()), needle, &s)
+			if result != nil && reflect.ValueOf(result).Int() == 0 {
+				return true
+			}
+		}
 		return false
 	}
-	if c.visited == nil {
-		c.visited = map[visit]bool{}
-	} else if c.visited[v] {
-		return true
-	}
-	c.visited[v] = true
-	return false
 }
 
-func deepEquals(lhs reflect.Value, rhs reflect.Value) bool {
-	var budget = 32
-	var equal = compareSmall(lhs, rhs, &budget)
-	if budget >= 0 {
-		return equal
+func (s *session) isCollection(v reflect.Value) bool {
+	if s.budget > 0 {
+		var budget = s.budget
+		var unwrapped = numberValue(directUnwrap(v, &budget))
+		if budget >= 0 {
+			s.budget = budget
+			return collectionKind(unwrapped)
+		}
 	}
-	return deepEqualsVisited(lhs, rhs, 0, 0, &comparison{})
+	s.budget = -1
+	var r resolution
+	r, s.resolved = resolve(v, s.resolved)
+	return collectionKind(r.value)
 }
 
-// compareSmall needs no identity bookkeeping. Each descent or indirection
-// spends a step; exhaustion restarts the comparison with cycle tracking.
-func compareSmall(lhs, rhs reflect.Value, budget *int) bool {
-	*budget--
+func (s *session) deepEquals(lhs reflect.Value, rhs reflect.Value) bool {
+	if s.budget > 0 {
+		var budget = s.budget
+		var equal = directEquals(lhs, rhs, &budget)
+		if budget >= 0 {
+			s.budget = budget
+			return equal
+		}
+	}
+	s.budget = -1
+	var equal bool
+	equal, s.resolved = trackedEquals(lhs, rhs, s.resolved)
+	return equal
+}
+
+// trackedEquals is deepEquals on the tracked path. resolved is the
+// session's pointer resolutions, shared with its other comparisons, and
+// returned with the ones this comparison adds.
+func trackedEquals(lhs reflect.Value, rhs reflect.Value, resolved map[resolveKey]resolution) (bool, map[resolveKey]resolution) {
+	var t = tracker{resolved: resolved}
+	var equal = t.run(lhs, rhs)
+	if equal && t.asymmetric {
+		// The relation is not symmetric for maps whose key types differ, so
+		// pairs joined by transitivity may hide a difference: compare again,
+		// joining only the ordered pairs actually compared.
+		t = tracker{resolved: t.resolved, ordered: true}
+		equal = t.run(lhs, rhs)
+	}
+	return equal, t.resolved
+}
+
+// directEquals is v1.4.0's deepEquals, one step of the budget per pair and
+// per pointer or interface followed. It reports an unequal pair as soon as
+// it finds one; when the budget runs out first its result is meaningless and
+// the caller starts again on the tracked path.
+func directEquals(lhs reflect.Value, rhs reflect.Value, budget *int) bool {
+	if *budget--; *budget < 0 {
+		return false
+	}
+	if lhs.Kind() == reflect.Interface || lhs.Kind() == reflect.Ptr {
+		lhs = directUnwrap(lhs, budget)
+	}
+	if rhs.Kind() == reflect.Interface || rhs.Kind() == reflect.Ptr {
+		rhs = directUnwrap(rhs, budget)
+	}
 	if *budget < 0 {
 		return false
 	}
-	lhs = numberValue(unwrapSmall(lhs, budget))
-	rhs = numberValue(unwrapSmall(rhs, budget))
-	if *budget < 0 {
-		return false
-	}
-	if !lhs.IsValid() || !rhs.IsValid() {
-		return !lhs.IsValid() && !rhs.IsValid()
-	}
-	if lf, ok := toFloat(lhs); ok {
-		rf, rok := toFloat(rhs)
-		return rok && (lf == rf || (math.IsNaN(lf) && math.IsNaN(rf)))
-	}
-	switch lhs.Kind() {
-	case reflect.Slice, reflect.Array:
-		if (rhs.Kind() != reflect.Slice && rhs.Kind() != reflect.Array) || lhs.Len() != rhs.Len() {
-			return false
-		}
-		for i := 0; i < lhs.Len(); i++ {
-			if !compareSmall(lhs.Index(i), rhs.Index(i), budget) {
-				return false
-			}
-		}
-		return true
-	case reflect.Map:
-		if rhs.Kind() != reflect.Map || lhs.Len() != rhs.Len() {
-			return false
-		}
-		iter := lhs.MapRange()
-		for iter.Next() {
-			key := iter.Key()
-			if !key.Type().AssignableTo(rhs.Type().Key()) {
-				return false
-			}
-			rv := rhs.MapIndex(key)
-			if !rv.IsValid() || !compareSmall(iter.Value(), rv, budget) {
-				return false
-			}
-		}
-		return true
-	}
-	return lhs.Kind() == rhs.Kind() && reflect.DeepEqual(lhs.Interface(), rhs.Interface())
-}
-
-func unwrapSmall(v reflect.Value, budget *int) reflect.Value {
-	for v.Kind() == reflect.Interface || v.Kind() == reflect.Ptr {
-		*budget--
-		if *budget < 0 || v.IsNil() {
-			return reflect.Value{}
-		}
-		v = v.Elem()
-	}
-	return v
-}
-
-// address is where the slice, map or array v, reached from source through
-// pointers and interfaces, lives; 0 when that is unknown. at is where source
-// itself lives when it is an array element of a known address, else 0.
-//
-// An array held by value in an interface is identified by the interface's
-// data word, which every copy of that interface value shares. The word points
-// to the array when the array is larger than a pointer; a smaller one may be
-// stored in the word itself, so it gets no address that way.
-func address(v reflect.Value, source reflect.Value, at uintptr, memo *map[reflect.Value]uintptr) uintptr {
-	if v.Kind() != reflect.Array {
-		return v.Pointer()
-	}
-	if v.CanAddr() {
-		return v.UnsafeAddr()
-	}
-	if source.Kind() == reflect.Array {
-		return at
-	}
-	var path []reflect.Value
-	var box reflect.Value
-	for source.Kind() == reflect.Interface || source.Kind() == reflect.Ptr {
-		if source.Kind() == reflect.Ptr && memo != nil {
-			if address, ok := (*memo)[source]; ok {
-				for _, pointer := range path {
-					(*memo)[pointer] = address
-				}
-				return address
-			}
-			path = append(path, source)
-		}
-		if source.Kind() == reflect.Interface {
-			box = source
-		}
-		source = source.Elem()
-		if source.Kind() == reflect.Array {
-			break
-		}
-	}
-	var result uintptr
-	if box.IsValid() && box.CanInterface() && v.Type().Size() > unsafe.Sizeof(uintptr(0)) {
-		var boxed = box.Interface()
-		result = uintptr((*[2]unsafe.Pointer)(unsafe.Pointer(&boxed))[1])
-	}
-	if memo != nil && len(path) > 0 {
-		if *memo == nil {
-			*memo = make(map[reflect.Value]uintptr)
-		}
-		for _, pointer := range path {
-			(*memo)[pointer] = result
-		}
-	}
-	return result
-}
-
-// firstPointer is the first non-nil pointer unwrap follows from v, or the
-// zero Value when it reaches anything else first.
-func firstPointer(v reflect.Value) reflect.Value {
-	for v.Kind() == reflect.Interface && !v.IsNil() {
-		v = v.Elem()
-	}
-	if v.Kind() == reflect.Ptr && !v.IsNil() {
-		return v
-	}
-	return reflect.Value{}
-}
-
-// deepEqualsVisited compares lhs and rhs; lhsAt and rhsAt are where they
-// live when they are array elements of a known address, else 0.
-func deepEqualsVisited(lhs reflect.Value, rhs reflect.Value, lhsAt uintptr, rhsAt uintptr, c *comparison) bool {
-	c.depth++
-	c.steps++
-	var result = deepEqualsAt(lhs, rhs, lhsAt, rhsAt, c)
-	c.depth--
-	return result
-}
-
-func deepEqualsAt(lhsSource reflect.Value, rhsSource reflect.Value, lhsAt uintptr, rhsAt uintptr, c *comparison) bool {
-	var tracking = c.tracking()
-	if tracking {
-		// A pair of pointers compared again is a cycle through them (a
-		// pointer to an interface holding a value that points back), so it
-		// counts as equal, as in reflect.DeepEqual.
-		if l, r := firstPointer(lhsSource), firstPointer(rhsSource); l.IsValid() && r.IsValid() &&
-			c.seen(visit{l.Pointer(), r.Pointer(), 0, l.Type(), r.Type()}) {
-			return true
-		}
-	}
-	var lhs, rhs = numberValue(unwrapMemo(lhsSource, &c.resolved)), numberValue(unwrapMemo(rhsSource, &c.resolved))
+	lhs, rhs = numberValue(lhs), numberValue(rhs)
 	if !lhs.IsValid() || !rhs.IsValid() {
 		return !lhs.IsValid() && !rhs.IsValid()
 	}
@@ -516,15 +366,15 @@ func deepEqualsAt(lhsSource reflect.Value, rhsSource reflect.Value, lhsAt uintpt
 		if lhs.Len() != rhs.Len() {
 			return false
 		}
-		var l, r uintptr
-		if tracking {
-			l, r = address(lhs, lhsSource, lhsAt, &c.addresses), address(rhs, rhsSource, rhsAt, &c.addresses)
-			if c.seen(visit{l, r, lhs.Len(), lhs.Type(), rhs.Type()}) {
-				return true
+		if lhs.Kind() == reflect.Slice && rhs.Kind() == reflect.Slice {
+			if l, ok := lhs.Interface().([]interface{}); ok {
+				if r, ok := rhs.Interface().([]interface{}); ok {
+					return directEqualsElements(l, r, budget)
+				}
 			}
 		}
 		for i := 0; i < lhs.Len(); i++ {
-			if !deepEqualsVisited(lhs.Index(i), rhs.Index(i), elementAt(lhs, l, i), elementAt(rhs, r, i), c) {
+			if !directEquals(lhs.Index(i), rhs.Index(i), budget) {
 				return false
 			}
 		}
@@ -533,9 +383,6 @@ func deepEqualsAt(lhsSource reflect.Value, rhsSource reflect.Value, lhsAt uintpt
 		if rhs.Kind() != reflect.Map || lhs.Len() != rhs.Len() {
 			return false
 		}
-		if tracking && c.seen(visit{lhs.Pointer(), rhs.Pointer(), lhs.Len(), lhs.Type(), rhs.Type()}) {
-			return true
-		}
 		iter := lhs.MapRange()
 		for iter.Next() {
 			key := iter.Key()
@@ -543,7 +390,7 @@ func deepEqualsAt(lhsSource reflect.Value, rhsSource reflect.Value, lhsAt uintpt
 				return false
 			}
 			rv := rhs.MapIndex(key)
-			if !rv.IsValid() || !deepEqualsVisited(iter.Value(), rv, 0, 0, c) {
+			if !rv.IsValid() || !directEquals(iter.Value(), rv, budget) {
 				return false
 			}
 		}
@@ -556,12 +403,309 @@ func deepEqualsAt(lhsSource reflect.Value, rhsSource reflect.Value, lhsAt uintpt
 	return reflect.DeepEqual(lhs.Interface(), rhs.Interface())
 }
 
-// elementAt is where element i of the array v, which lives at at, lives;
-// 0 when at is unknown or v is not an array (a slice's elements are
-// addressable themselves).
-func elementAt(v reflect.Value, at uintptr, i int) uintptr {
-	if at == 0 || v.Kind() != reflect.Array {
-		return 0
+// directEqualsElements is directEquals on the elements of two lists of the
+// type audience values decode to.
+func directEqualsElements(lhs []interface{}, rhs []interface{}, budget *int) bool {
+	for i := range lhs {
+		if !directEquals(reflect.ValueOf(lhs[i]), reflect.ValueOf(rhs[i]), budget) {
+			return false
+		}
 	}
-	return at + uintptr(i)*v.Type().Elem().Size()
+	return true
+}
+
+// directUnwrap follows pointers and interfaces to the value they hold, one
+// step of the budget each; a nil one gives the zero Value.
+func directUnwrap(v reflect.Value, budget *int) reflect.Value {
+	for v.Kind() == reflect.Interface || v.Kind() == reflect.Ptr {
+		if *budget--; *budget < 0 || v.IsNil() {
+			return reflect.Value{}
+		}
+		v = v.Elem()
+	}
+	return v
+}
+
+// A pair is what two unwrapped values are to each other.
+type pair int
+
+const (
+	pairDecided pair = iota // equal or not, without looking inside
+	pairList                // two lists of the same length
+	pairMap                 // two maps of the same length
+)
+
+// scalarEquals is directEquals for the tracked path: it compares two
+// unwrapped values the same way, and reports when they are two lists or two
+// maps of the same length, whose elements decide.
+func scalarEquals(lhs reflect.Value, rhs reflect.Value) (bool, pair) {
+	if !lhs.IsValid() || !rhs.IsValid() {
+		return !lhs.IsValid() && !rhs.IsValid(), pairDecided
+	}
+	if lf, ok := toFloat(lhs); ok {
+		var rf, rok = toFloat(rhs)
+		return rok && (lf == rf || (math.IsNaN(lf) && math.IsNaN(rf))), pairDecided
+	}
+	switch lhs.Kind() {
+	case reflect.Slice, reflect.Array:
+		if (rhs.Kind() != reflect.Slice && rhs.Kind() != reflect.Array) || lhs.Len() != rhs.Len() {
+			return false, pairDecided
+		}
+		return true, pairList
+	case reflect.Map:
+		if rhs.Kind() != reflect.Map || lhs.Len() != rhs.Len() {
+			return false, pairDecided
+		}
+		return true, pairMap
+	}
+	return lhs.Kind() == rhs.Kind() && reflect.DeepEqual(lhs.Interface(), rhs.Interface()), pairDecided
+}
+
+// mapValue is rhs[key], or false when rhs has no such key or cannot hold it.
+func mapValue(rhs reflect.Value, key reflect.Value) (reflect.Value, bool) {
+	if !key.Type().AssignableTo(rhs.Type().Key()) {
+		return reflect.Value{}, false
+	}
+	var value = rhs.MapIndex(key)
+	return value, value.IsValid()
+}
+
+type resolveKey struct {
+	address uintptr
+	typ     reflect.Type
+}
+
+// resolution is what a value leads to through pointers and interfaces, and
+// the interface that holds it when no pointer follows that interface.
+type resolution struct {
+	value, box reflect.Value
+}
+
+// resolve follows pointers and interfaces to the value they hold. Every
+// pointer on the way resolves once per session, recorded in resolved (which
+// it returns, made when nil), so many references to one long chain cost one
+// walk. A chain that loops back on itself resolves to the pointer where the
+// loop closes, which is not nil.
+func resolve(v reflect.Value, resolved map[resolveKey]resolution) (resolution, map[resolveKey]resolution) {
+	var r resolution
+	var path []resolveKey
+	var found bool
+	for !found && (v.Kind() == reflect.Interface || v.Kind() == reflect.Ptr) {
+		switch {
+		case v.IsNil():
+			v, r.box = reflect.Value{}, reflect.Value{}
+			found = true
+		case v.Kind() == reflect.Interface:
+			r.box = v
+			v = v.Elem()
+		default:
+			var key = resolveKey{v.Pointer(), v.Type()}
+			if known, ok := resolved[key]; ok {
+				r, found = known, true
+				break
+			}
+			if resolved == nil {
+				resolved = map[resolveKey]resolution{}
+			}
+			resolved[key] = resolution{value: v}
+			path = append(path, key)
+			r.box = reflect.Value{}
+			v = v.Elem()
+		}
+	}
+	if !found || !v.IsValid() {
+		r.value = numberValue(v)
+	}
+	for _, key := range path {
+		resolved[key] = r
+	}
+	return r, resolved
+}
+
+// identity is what the tracked path knows a list or map by, so that meeting
+// it again is recognised. Two values with the same identity are the same
+// value.
+type identity struct {
+	space   int8
+	address uintptr
+	parent  int
+	index   int
+	key     interface{}
+	typ     reflect.Type
+	length  int
+}
+
+const (
+	spaceAddress  int8 = iota // where a slice's or map's data, or an addressable array, lives
+	spaceBox                  // an array held in an interface, by the interface's data word
+	spaceElement              // an array element of a list with no address, by its list and index
+	spaceMapValue             // a map's value, by its map and key
+)
+
+// tracked is a pair to compare. lhsParent and rhsParent are the identities
+// of the lists or maps it is in, and index or key its place there.
+type tracked struct {
+	lhs, rhs             reflect.Value
+	lhsParent, rhsParent int
+	index                int
+	key                  interface{}
+	inMap, keyValid      bool
+}
+
+// tracker walks both values with an explicit stack, so any depth fits. Two
+// identities found equal are joined, and a pair already joined is not
+// compared again, as union-find deep-equal algorithms do: comparing values
+// with cycles or shared parts, however they repeat, takes time close to
+// linear in the distinct parts. Joining a pair assumes it is equal; if it is
+// not, some pair inside it differs, the walk finds that pair, and the
+// result is false.
+type tracker struct {
+	resolved   map[resolveKey]resolution
+	stack      []tracked
+	ids        map[identity]int
+	parent     []int
+	self       map[int]bool
+	ordered    bool
+	pairs      map[[2]int]bool
+	asymmetric bool
+}
+
+func (t *tracker) run(lhs reflect.Value, rhs reflect.Value) bool {
+	t.stack = append(t.stack, tracked{lhs: lhs, rhs: rhs, lhsParent: -1, rhsParent: -1})
+	for len(t.stack) > 0 {
+		var top = t.stack[len(t.stack)-1]
+		t.stack = t.stack[:len(t.stack)-1]
+		if !t.step(top) {
+			return false
+		}
+	}
+	return true
+}
+
+// step compares one pair, pushing its elements when they decide.
+func (t *tracker) step(p tracked) bool {
+	var l, r resolution
+	l, t.resolved = resolve(p.lhs, t.resolved)
+	r, t.resolved = resolve(p.rhs, t.resolved)
+	var lhs, rhs = l.value, r.value
+	var equal, kind = scalarEquals(lhs, rhs)
+	if kind == pairDecided {
+		return equal
+	}
+	var lid, rid = t.node(lhs, l.box, p.lhs, p.lhsParent, p), t.node(rhs, r.box, p.rhs, p.rhsParent, p)
+	if t.joined(lid, rid) {
+		return true
+	}
+	if kind == pairList {
+		for i := lhs.Len() - 1; i >= 0; i-- {
+			t.stack = append(t.stack, tracked{lhs: lhs.Index(i), rhs: rhs.Index(i), lhsParent: lid, rhsParent: rid, index: i})
+		}
+		return true
+	}
+	if lhs.Type().Key() != rhs.Type().Key() {
+		t.asymmetric = true
+	}
+	var iter = lhs.MapRange()
+	for iter.Next() {
+		var rv, ok = mapValue(rhs, iter.Key())
+		if !ok {
+			return false
+		}
+		var next = tracked{lhs: iter.Value(), rhs: rv, lhsParent: lid, rhsParent: rid, inMap: true}
+		if k := iter.Key(); k.CanInterface() {
+			next.key, next.keyValid = k.Interface(), true
+		}
+		t.stack = append(t.stack, next)
+	}
+	return true
+}
+
+// node is the identity of the list or map v, reached from source; box is
+// the interface that holds v, and parent the identity of the list or map
+// source is in.
+func (t *tracker) node(v reflect.Value, box reflect.Value, source reflect.Value, parent int, p tracked) int {
+	var key = identity{typ: v.Type(), length: -1}
+	if v.Kind() != reflect.Map {
+		key.length = v.Len()
+	}
+	var indirect = source.Kind() == reflect.Interface || source.Kind() == reflect.Ptr
+	switch {
+	case v.Kind() != reflect.Array:
+		key.space, key.address = spaceAddress, v.Pointer()
+		if key.address == 0 {
+			return t.fresh()
+		}
+	case v.CanAddr():
+		key.space, key.address = spaceAddress, v.UnsafeAddr()
+	case box.IsValid() && box.CanInterface():
+		// The interface holds an immutable copy of the array, or the array
+		// itself when it fits in the word: a word and a type always mean
+		// the same value.
+		var boxed = box.Interface()
+		key.space, key.address = spaceBox, uintptr((*[2]unsafe.Pointer)(unsafe.Pointer(&boxed))[1])
+	case indirect || parent < 0:
+		return t.fresh()
+	case p.inMap:
+		if !p.keyValid {
+			return t.fresh()
+		}
+		key.space, key.parent, key.key = spaceMapValue, parent, p.key
+	default:
+		key.space, key.parent, key.index = spaceElement, parent, p.index
+	}
+	if id, ok := t.ids[key]; ok {
+		return id
+	}
+	if t.ids == nil {
+		t.ids = map[identity]int{}
+	}
+	var id = t.fresh()
+	t.ids[key] = id
+	return id
+}
+
+func (t *tracker) fresh() int {
+	var id = len(t.parent)
+	t.parent = append(t.parent, id)
+	return id
+}
+
+func (t *tracker) find(id int) int {
+	for t.parent[id] != id {
+		t.parent[id] = t.parent[t.parent[id]]
+		id = t.parent[id]
+	}
+	return id
+}
+
+// joined reports whether l and r were already joined, joining them if not.
+// A value is compared with itself once.
+func (t *tracker) joined(l int, r int) bool {
+	if t.ordered {
+		var key = [2]int{l, r}
+		if t.pairs[key] {
+			return true
+		}
+		if t.pairs == nil {
+			t.pairs = map[[2]int]bool{}
+		}
+		t.pairs[key] = true
+		return false
+	}
+	if l == r {
+		if t.self[l] {
+			return true
+		}
+		if t.self == nil {
+			t.self = map[int]bool{}
+		}
+		t.self[l] = true
+		return false
+	}
+	var lr, rr = t.find(l), t.find(r)
+	if lr == rr {
+		return true
+	}
+	t.parent[lr] = rr
+	return false
 }

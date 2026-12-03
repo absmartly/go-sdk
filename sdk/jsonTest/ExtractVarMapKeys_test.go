@@ -66,7 +66,7 @@ func TestDeepEqualsComparesSharedArraysByLength(t *testing.T) {
 	var a = []interface{}{1, 2, 3}
 	var b = []interface{}{1, 2, 4}
 	var expr = []interface{}{map[string]interface{}{"eq": []interface{}{map[string]interface{}{"var": "h"}, map[string]interface{}{"var": "n"}}}}
-	// Nested past the depth from which pairs are recorded.
+	// Nested, so the comparison tracks the lists it meets.
 	var nest = func(v interface{}) interface{} {
 		for i := 0; i < 10; i++ {
 			v = []interface{}{v}
@@ -77,9 +77,9 @@ func TestDeepEqualsComparesSharedArraysByLength(t *testing.T) {
 	assert(true, jsonexpr.EvaluateBooleanExpr(expr, map[string]interface{}{"h": nest([]interface{}{a[:2], a[:2]}), "n": nest([]interface{}{b[:2], b[:2]})}), t)
 }
 
-// Comparing a wide list of shallow lists records no pairs, so it allocates
-// no more than the comparison's own values do.
-func TestShallowListComparisonRecordsNoPairs(t *testing.T) {
+// Comparing a wide list of shallow lists allocates no more than the
+// comparison's own values do.
+func TestShallowListComparisonDoesNotAllocate(t *testing.T) {
 	var haystack = make([]interface{}, 0, 40)
 	for i := 0; i < 40; i++ {
 		haystack = append(haystack, []interface{}{"a", float64(i)})
@@ -93,7 +93,7 @@ func TestShallowListComparisonRecordsNoPairs(t *testing.T) {
 }
 
 // Arrays held by value are compared element by element even when they are
-// boxed apart, deep enough that compared pairs are recorded.
+// boxed apart, deep enough that the comparison tracks them.
 func TestDeepEqualsBoxedArrays(t *testing.T) {
 	var nest = func(v interface{}) interface{} {
 		for i := 0; i < 10; i++ {
@@ -129,7 +129,7 @@ func pointerChain(n int, value interface{}) interface{} {
 	return value
 }
 
-// A pointer chain longer than the depth from which loops are checked still
+// A pointer chain longer than the depth from which unwrap checks for loops
 // resolves to its value.
 func TestDeepEqualsLongPointerChains(t *testing.T) {
 	var expr = []interface{}{map[string]interface{}{"eq": []interface{}{map[string]interface{}{"var": "h"}, map[string]interface{}{"var": "n"}}}}
@@ -160,7 +160,7 @@ func TestDeepEqualsSelfPointerIsNotNil(t *testing.T) {
 	assert(true, jsonexpr.EvaluateBooleanExpr(expr, map[string]interface{}{"h": []interface{}{loop}, "n": []interface{}{loop}}), t)
 }
 
-// Elements of one array are recorded at their own addresses: the second
+// Elements of one array are tracked at their own places: the second
 // element of an array is not taken for its first.
 func TestDeepEqualsArrayElementsAreDistinct(t *testing.T) {
 	var nest = func(v interface{}) interface{} {
@@ -201,7 +201,7 @@ func TestSharedPointerChainsResolveOncePerComparison(t *testing.T) {
 			if elapsed := time.Since(start); elapsed > time.Second {
 				t.Errorf("%T shared chain comparison with different links=%v took %v", leaf, differentLinks, elapsed)
 			}
-			// Each distinct starting link is recorded once; quadratic work would be
+			// Each distinct starting link resolves once; quadratic work would be
 			// about n*n/2 steps.
 			if allocs := testing.AllocsPerRun(1, func() { evaluator.Compare(lhs, rhs) }); allocs > 4*n {
 				t.Errorf("%T shared chain comparison with different links=%v allocated %v times", leaf, differentLinks, allocs)

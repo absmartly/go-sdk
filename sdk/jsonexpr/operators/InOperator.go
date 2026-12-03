@@ -2,9 +2,11 @@ package operators
 
 import (
 	"encoding/json"
-	"github.com/absmartly/go-sdk/sdk/jsonexpr/eval"
 	"reflect"
 	"strings"
+
+	"github.com/absmartly/go-sdk/sdk/jsonexpr/eval"
+	"github.com/absmartly/go-sdk/sdk/jsonexpr/internal/membership"
 )
 
 var stringType = reflect.TypeOf("")
@@ -20,13 +22,9 @@ func (v InOperator) Binary(evaluator eval.Evaluator, haystack interface{}, needl
 	}
 	var tp = reflect.ValueOf(haystack)
 	if tp.Kind() == reflect.Array || tp.Kind() == reflect.Slice {
-		for i := 0; i < tp.Len(); i++ {
-			var result = evaluator.Compare(reflect.ValueOf(tp.Index(i).Interface()), reflect.ValueOf(needle))
-			if result != nil && reflect.ValueOf(result).Int() == 0 {
-				return true
-			}
-		}
-		return false
+		// An element matches when evaluator.Compare gives 0 for it; one
+		// session compares them all.
+		return membership.Contains(tp, reflect.ValueOf(needle))
 	} else if tp.Kind() == reflect.String {
 		var needleString, error = evaluator.StringConvert(reflect.ValueOf(needle))
 		return error == nil && strings.Contains(tp.String(), needleString)

@@ -16,17 +16,26 @@ func settleWhenCalled(t *testing.T, publisher *heldPublisher, i int, err error) 
 	var settled = make(chan struct{})
 	go func() {
 		defer close(settled)
-		var deadline = time.Now().Add(5 * time.Second)
-		for publisher.calls() <= i {
-			if time.Now().After(deadline) {
-				t.Errorf("publisher call %d never made", i)
-				return
-			}
-			time.Sleep(time.Millisecond)
+		if publisher.awaitCall(t, i, 5*time.Second) {
+			publisher.settle(t, i, err)
 		}
-		publisher.settle(t, i, err)
 	}()
 	return settled
+}
+
+// boundedClose runs close and fails the test when it does not return in
+// five seconds, so a hung close fails instead of blocking the suite.
+func boundedClose(t *testing.T, close func() error) error {
+	t.Helper()
+	var result = make(chan error, 1)
+	go func() { result <- close() }()
+	select {
+	case err := <-result:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatal("close did not return")
+		return nil
+	}
 }
 
 func closeErrorEvents(logger *MockEventLogger) []error {
@@ -57,7 +66,7 @@ func TestCloseWithErrorReturnsFailedFinalPublishAndRetries(t *testing.T) {
 
 	var publishFailed = errors.New("Publish failed")
 	var settled = settleWhenCalled(t, publisher, 0, publishFailed)
-	var err = ctx.CloseWithError()
+	var err = boundedClose(t, ctx.CloseWithError)
 	<-settled
 	if !errors.Is(err, publishFailed) {
 		t.Fatalf("CloseWithError returned %v, want %v", err, publishFailed)
@@ -72,7 +81,7 @@ func TestCloseWithErrorReturnsFailedFinalPublishAndRetries(t *testing.T) {
 	assertAny(int32(1), ctx.GetPendingCount(), t)
 
 	settled = settleWhenCalled(t, publisher, 1, nil)
-	assertAny(nil, ctx.CloseWithError(), t)
+	assertAny(nil, boundedClose(t, ctx.CloseWithError), t)
 	<-settled
 	assertAny(true, ctx.IsClosed(), t)
 	assertAny(int32(0), ctx.GetPendingCount(), t)
@@ -80,7 +89,7 @@ func TestCloseWithErrorReturnsFailedFinalPublishAndRetries(t *testing.T) {
 	assertAny(goalNames(publisher.event(t, 0).Goals), goalNames(publisher.event(t, 1).Goals), t)
 	assertAny([]string{"goal1"}, goalNames(publisher.event(t, 1).Goals), t)
 
-	assertAny(nil, ctx.CloseWithError(), t)
+	assertAny(nil, boundedClose(t, ctx.CloseWithError), t)
 	assertAny(2, publisher.calls(), t)
 }
 
@@ -92,7 +101,7 @@ func TestCloseLogsFailedFinalPublishAndKeepsEventsForRetry(t *testing.T) {
 
 	var publishFailed = errors.New("Publish failed")
 	var settled = settleWhenCalled(t, publisher, 0, publishFailed)
-	ctx.Close()
+	boundedClose(t, func() error { ctx.Close(); return nil })
 	<-settled
 	var errs = closeErrorEvents(logger)
 	if len(errs) != 1 || errs[0] != publishFailed {
@@ -103,7 +112,7 @@ func TestCloseLogsFailedFinalPublishAndKeepsEventsForRetry(t *testing.T) {
 	assertAny(int32(1), ctx.GetPendingCount(), t)
 
 	settled = settleWhenCalled(t, publisher, 1, nil)
-	ctx.Close()
+	boundedClose(t, func() error { ctx.Close(); return nil })
 	<-settled
 	assertAny(true, ctx.IsClosed(), t)
 	assertAny(int32(0), ctx.GetPendingCount(), t)
@@ -131,7 +140,7 @@ func TestCloseAsyncSettlesWithFailedFinalPublish(t *testing.T) {
 	<-settled
 	assertAny(int32(0), ctx.GetPendingCount(), t)
 	assertAny([]string{"goal1"}, goalNames(publisher.event(t, 1).Goals), t)
-	assertAny(nil, ctx.CloseWithError(), t)
+	assertAny(nil, boundedClose(t, ctx.CloseWithError), t)
 	assertAny(true, ctx.IsClosed(), t)
 	assertAny(2, publisher.calls(), t)
 }
@@ -140,7 +149,7 @@ func TestCloseWithErrorSucceedsWithNothingQueued(t *testing.T) {
 	var publisher = &heldPublisher{}
 	var logger = &MockEventLogger{}
 	var ctx = createHeldPublisherContext(t, publisher, logger)
-	assertAny(nil, ctx.CloseWithError(), t)
+	assertAny(nil, boundedClose(t, ctx.CloseWithError), t)
 	assertAny(true, ctx.IsClosed(), t)
 	assertAny(0, publisher.calls(), t)
 	assertAny(0, len(closeErrorEvents(logger)), t)
@@ -213,7 +222,7 @@ func TestCloseWithErrorReturnsErrorOfPublisherThatFailsImmediately(t *testing.T)
 	var ctx = createTrackedContext(clock, config, dataFutureReady, dataProvider, publisher, nil, variableParser, audienceMatcher)
 	assertAny(nil, ctx.Track("goal1", nil), t)
 
-	if err := ctx.CloseWithError(); !errors.Is(err, publishFailed) {
+	if err := boundedClose(t, ctx.CloseWithError); !errors.Is(err, publishFailed) {
 		t.Fatalf("CloseWithError returned %v, want %v", err, publishFailed)
 	}
 	closing, err := ctx.CloseAsync()
@@ -247,11 +256,11 @@ func TestCloseWithErrorReturnsLatestImmediateFailure(t *testing.T) {
 		t.Fatalf("Publish returned %v, want %v", err, first)
 	}
 	publisher.err = second
-	if err := ctx.CloseWithError(); !errors.Is(err, second) {
+	if err := boundedClose(t, ctx.CloseWithError); !errors.Is(err, second) {
 		t.Fatalf("CloseWithError returned %v, want %v", err, second)
 	}
 	publisher.err = nil
-	assertAny(nil, ctx.CloseWithError(), t)
+	assertAny(nil, boundedClose(t, ctx.CloseWithError), t)
 	assertAny(true, ctx.IsClosed(), t)
 	assertAny(int32(0), ctx.GetPendingCount(), t)
 	assertAny(int32(3), atomic.LoadInt32(&publisher.calls), t)
