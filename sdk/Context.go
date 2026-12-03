@@ -97,8 +97,8 @@ type contextState struct {
 	// inflight_ holds the publishes that have been sent and not yet settled. Guarded by stateLock_.
 	inflight_ []*future.Future
 	// closeFailure_ records the failure of each publish whose events are put
-	// back in the queue while a close attempt runs, so the close can return
-	// the first. Nil when no close is running. Guarded by EventLock_.
+	// back in the queue after a close attempt has taken it, so the close can
+	// return the first. Nil when no close is running. Guarded by EventLock_.
 	closeFailure_ func(error)
 
 	attrsSeq_ int32
@@ -2534,7 +2534,7 @@ func (c *Context) PublishAsync() (*future.Future, error) {
 		return nil, err
 	}
 
-	var result, _, _ = c.flush()
+	var result, _, _ = c.flush(nil)
 	return result, nil
 }
 
@@ -2543,7 +2543,7 @@ func (c *Context) Publish() error {
 	if err := c.CheckNotClosed(); err != nil {
 		return err
 	}
-	var result, op, _ = c.flush()
+	var result, op, _ = c.flush(nil)
 	if op != nil && !result.Ready() {
 		// A deserializer calling Publish lends the gate to the publish's
 		// logger, as Refresh does to its own.
@@ -2779,13 +2779,11 @@ func (c *Context) closeAttempt() (*future.Future, *future.Future) {
 		}
 		failureLock.Unlock()
 	}
-	// Record failures from before the flush, so one that settles during it,
-	// before the first snapshot, still counts in the order it happened.
-	c.EventLock_.Lock()
-	st.closeFailure_ = recordFailure
-	c.EventLock_.Unlock()
-
-	var _, _, own = c.flush()
+	// flush installs recordFailure when it takes the queue. A batch that
+	// failed before then is in the queue the close resends, so it fails the
+	// close only if that resend fails, as in v1.4.0; one that fails after is
+	// left queued, and the first such failure is the close's error.
+	var _, _, own = c.flush(recordFailure)
 
 	// settle waits for every publish in flight and then decides, under
 	// EventLock_, whether the context can be sealed. A publish that fails puts
@@ -4588,13 +4586,15 @@ func (c *Context) SetDataFailed(err error) {
 }
 
 func (c *Context) Flush() *future.Future {
-	var result, _, _ = c.flush()
+	var result, _, _ = c.flush(nil)
 	return result
 }
 
 // flush is Flush, also returning the operation that runs the publish's event
 // logger and the publish's transport outcome, both nil when nothing was sent.
-func (c *Context) flush() (*future.Future, *gateOperation, *future.Future) {
+// A close passes onRequeue, which flush installs as the close's failure
+// recorder in the critical section that takes the queue.
+func (c *Context) flush(onRequeue func(error)) (*future.Future, *gateOperation, *future.Future) {
 	c = c.live()
 	var st = c.state()
 	c.ClearTimeout()
@@ -4606,6 +4606,9 @@ func (c *Context) flush() (*future.Future, *gateOperation, *future.Future) {
 		var eventCount int32
 
 		c.EventLock_.Lock()
+		if onRequeue != nil {
+			st.closeFailure_ = onRequeue
+		}
 		eventCount = c.PendingCount_.Load().(int32)
 		var exposures = make([]jsonmodels.Exposure, len(c.Exposures_))
 		var achievements = make([]jsonmodels.GoalAchievement, len(c.Achievements_))
@@ -4695,6 +4698,9 @@ func (c *Context) flush() (*future.Future, *gateOperation, *future.Future) {
 		}
 	} else {
 		c.EventLock_.Lock()
+		if onRequeue != nil {
+			st.closeFailure_ = onRequeue
+		}
 		c.Exposures_ = nil
 		c.Achievements_ = nil
 		c.PendingCount_.Store(int32(0))

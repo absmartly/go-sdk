@@ -545,3 +545,50 @@ func TestCloseReturnsItsOwnLaterFailureOverAnEarlierInFlightFailure(t *testing.T
 	assertAny(false, ctx.IsClosed(), t)
 	assertAny(int32(2), ctx.GetPendingCount(), t)
 }
+
+// A publish that fails after the close starts but before it takes the queue
+// puts its batch back where the close's own publish resends it. When that
+// resend succeeds, nothing was lost, so the close seals and returns nil, as
+// in v1.4.0. The Error event still reports the earlier failure.
+func TestCloseSealsWhenItsOwnPublishResendsAFailedBatch(t *testing.T) {
+	var earlier = errors.New("earlier publish failed")
+	var publisher = &heldPublisher{}
+	var logger = &MockEventLogger{}
+	var ctx = createHeldPublisherContext(t, publisher, logger)
+	assertAny(nil, ctx.Track("goal1", nil), t)
+	_, err := ctx.PublishAsync()
+	assertAny(nil, err, t)
+
+	// Hold the close at flush's ClearTimeout, after it has started but
+	// before it takes the queue.
+	ctx.TimeoutLock_.Lock()
+	var closing = make(chan error, 1)
+	go func() { closing <- ctx.CloseWithError() }()
+	var deadline = time.Now().Add(5 * time.Second)
+	for !ctx.IsClosing() {
+		if time.Now().After(deadline) {
+			ctx.TimeoutLock_.Unlock()
+			t.Fatal("close did not start")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	publisher.settle(t, 0, earlier)
+	assertAny(int32(1), ctx.GetPendingCount(), t)
+	ctx.TimeoutLock_.Unlock()
+
+	var settled = settleWhenCalled(t, publisher, 1, nil)
+	select {
+	case err := <-closing:
+		assertAny(nil, err, t)
+	case <-time.After(5 * time.Second):
+		t.Fatal("CloseWithError did not return")
+	}
+	<-settled
+	assertAny(true, ctx.IsClosed(), t)
+	assertAny(int32(0), ctx.GetPendingCount(), t)
+	assertAny([]string{"goal1"}, goalNames(publisher.event(t, 1).Goals), t)
+	var errs = closeErrorEvents(logger)
+	if len(errs) != 1 || errs[0] != earlier {
+		t.Fatalf("Error events %v, want [%v]", errs, earlier)
+	}
+}
