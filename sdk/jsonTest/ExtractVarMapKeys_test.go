@@ -66,12 +66,9 @@ func TestDeepEqualsComparesSharedArraysByLength(t *testing.T) {
 	var a = []interface{}{1, 2, 3}
 	var b = []interface{}{1, 2, 4}
 	var expr = []interface{}{map[string]interface{}{"eq": []interface{}{map[string]interface{}{"var": "h"}, map[string]interface{}{"var": "n"}}}}
-	// Nested, so the comparison tracks the lists it meets.
+	// Nested deep enough that the comparison tracks the lists it meets.
 	var nest = func(v interface{}) interface{} {
-		for i := 0; i < 10; i++ {
-			v = []interface{}{v}
-		}
-		return v
+		return trackedDepth(v)
 	}
 	assert(false, jsonexpr.EvaluateBooleanExpr(expr, map[string]interface{}{"h": nest([]interface{}{a[:2], a}), "n": nest([]interface{}{b[:2], b})}), t)
 	assert(true, jsonexpr.EvaluateBooleanExpr(expr, map[string]interface{}{"h": nest([]interface{}{a[:2], a[:2]}), "n": nest([]interface{}{b[:2], b[:2]})}), t)
@@ -96,10 +93,7 @@ func TestShallowListComparisonDoesNotAllocate(t *testing.T) {
 // boxed apart, deep enough that the comparison tracks them.
 func TestDeepEqualsBoxedArrays(t *testing.T) {
 	var nest = func(v interface{}) interface{} {
-		for i := 0; i < 10; i++ {
-			v = []interface{}{v}
-		}
-		return v
+		return trackedDepth(v)
 	}
 	var expr = []interface{}{map[string]interface{}{"eq": []interface{}{map[string]interface{}{"var": "h"}, map[string]interface{}{"var": "n"}}}}
 	var cases = []struct {
@@ -164,10 +158,7 @@ func TestDeepEqualsSelfPointerIsNotNil(t *testing.T) {
 // element of an array is not taken for its first.
 func TestDeepEqualsArrayElementsAreDistinct(t *testing.T) {
 	var nest = func(v interface{}) interface{} {
-		for i := 0; i < 10; i++ {
-			v = []interface{}{v}
-		}
-		return v
+		return trackedDepth(v)
 	}
 	var lhs = &[2][3]interface{}{{"a", "b", "c"}, {"a", "b", "c"}}
 	var rhs = &[2][3]interface{}{{"a", "b", "c"}, {"a", "b", "d"}}
@@ -220,4 +211,13 @@ func TestSmallCollectionComparisonDoesNotAllocate(t *testing.T) {
 			t.Errorf("small collection comparison allocated %v times", allocs)
 		}
 	}
+}
+
+// trackedDepth is v nested in single-element lists deep enough that a
+// comparison of it continues on the tracked path.
+func trackedDepth(v interface{}) interface{} {
+	for i := 0; i < 5000; i++ {
+		v = []interface{}{v}
+	}
+	return v
 }

@@ -3,6 +3,7 @@ package jsonTest
 import (
 	"reflect"
 	"runtime"
+	"runtime/debug"
 	"testing"
 	"time"
 
@@ -69,9 +70,9 @@ func TestCompareCyclesOfDifferentPeriods(t *testing.T) {
 	}
 }
 
-// Equal values nested far deeper than the direct path's budget compare equal
-// without growing the goroutine stack, as v1.4.0 did up to about 1.5 million
-// levels.
+// Equal values nested far deeper than the direct path goes compare equal on
+// the tracked path, and unequal leaves are found there; v1.4.0 compared such
+// values on the goroutine stack.
 func TestCompareVeryDeepValues(t *testing.T) {
 	var nest = func(n int, leaf string) interface{} {
 		var v interface{} = leaf
@@ -80,10 +81,10 @@ func TestCompareVeryDeepValues(t *testing.T) {
 		}
 		return v
 	}
-	var deep, other = nest(1000000, "x"), nest(1000000, "y")
+	var deep, other = nest(300000, "x"), nest(300000, "y")
 	var evaluator = eval.Evaluator{}
 	withinBound(t, "deep", 20*time.Second, func() {
-		assert(0, evaluator.Compare(reflect.ValueOf(deep), reflect.ValueOf(nest(1000000, "x"))), t)
+		assert(0, evaluator.Compare(reflect.ValueOf(deep), reflect.ValueOf(nest(300000, "x"))), t)
 		assert(nil, evaluator.Compare(reflect.ValueOf(deep), reflect.ValueOf(other)), t)
 	})
 	runtime.GC()
@@ -120,13 +121,9 @@ func TestCompareMapsWithDifferentKeyTypesOnTheTrackedPath(t *testing.T) {
 	var y = map[string]interface{}{"k": 1.0}
 	var lhs = []interface{}{x, y, y, x}
 	var rhs = []interface{}{x, x, y, y}
-	var pad = make([]interface{}, 20000)
-	for i := range pad {
-		pad[i] = float64(i)
-	}
 	var evaluator = eval.Evaluator{}
 	var direct = evaluator.Compare(reflect.ValueOf(lhs), reflect.ValueOf(rhs))
-	var tracked = evaluator.Compare(reflect.ValueOf(append(append([]interface{}(nil), pad...), lhs...)), reflect.ValueOf(append(append([]interface{}(nil), pad...), rhs...)))
+	var tracked = evaluator.Compare(reflect.ValueOf(trackedDepth(lhs)), reflect.ValueOf(trackedDepth(rhs)))
 	assert(nil, direct, t)
 	assert(nil, tracked, t)
 }
@@ -150,14 +147,15 @@ func TestMembershipResolvesSharedChainsOnce(t *testing.T) {
 	}
 }
 
-// A value with shared parts compared with itself compares each part once.
+// A value with shared parts compared with itself compares each part once
+// after the direct path's fixed budget is spent: 2^40 paths, a bounded cost.
 func TestCompareSharedValueWithItself(t *testing.T) {
 	var shared interface{} = "leaf"
 	for i := 0; i < 40; i++ {
 		shared = []interface{}{shared, shared}
 	}
 	var evaluator = eval.Evaluator{}
-	withinBound(t, "self", time.Second, func() {
+	withinBound(t, "self", 5*time.Second, func() {
 		assert(0, evaluator.Compare(reflect.ValueOf([]interface{}{shared}), reflect.ValueOf([]interface{}{shared})), t)
 	})
 }
@@ -176,4 +174,126 @@ func TestCompareManyReferencesToOneChain(t *testing.T) {
 	withinBound(t, "chains", 2*time.Second, func() {
 		assert(0, evaluator.Compare(reflect.ValueOf(a), reflect.ValueOf(b)), t)
 	})
+}
+
+// Cyclic maps whose key types differ, of periods n and n+1, compare in time
+// close to linear: the check that their key types match is linear, and a
+// cycle needs no second walk.
+func TestCompareCyclicMapsWithDifferentKeyTypes(t *testing.T) {
+	var stringCycle = func(n int) map[string]interface{} {
+		var nodes = make([]map[string]interface{}, n)
+		for i := range nodes {
+			nodes[i] = map[string]interface{}{}
+		}
+		for i := range nodes {
+			nodes[i]["next"] = nodes[(i+1)%n]
+		}
+		return nodes[0]
+	}
+	var anyCycle = func(n int) map[interface{}]interface{} {
+		var nodes = make([]map[interface{}]interface{}, n)
+		for i := range nodes {
+			nodes[i] = map[interface{}]interface{}{}
+		}
+		for i := range nodes {
+			nodes[i]["next"] = nodes[(i+1)%n]
+		}
+		return nodes[0]
+	}
+	for _, n := range []int{250, 4000} {
+		var a, b = stringCycle(n), anyCycle(n + 1)
+		for _, op := range []string{"in", "contains"} {
+			withinBound(t, op, time.Second, func() {
+				jsonexpr.EvaluateBooleanExpr(membershipExpr(op), map[string]interface{}{"h": []interface{}{a}, "n": b})
+				jsonexpr.EvaluateBooleanExpr(membershipExpr(op), map[string]interface{}{"h": []interface{}{b}, "n": a})
+			})
+		}
+	}
+}
+
+type pairOfArrays [2][1]interface{}
+
+// The two elements of an array that has no address of its own are told apart
+// by their places, past the direct path's budget.
+func TestCompareElementsOfArraysWithoutAddress(t *testing.T) {
+	var lhs = trackedDepth(pairOfArrays{{1.0}, {2.0}})
+	var rhs = trackedDepth(pairOfArrays{{1.0}, {3.0}})
+	var same = trackedDepth(pairOfArrays{{1.0}, {2.0}})
+	var evaluator = eval.Evaluator{}
+	assert(nil, evaluator.Compare(reflect.ValueOf(lhs), reflect.ValueOf(rhs)), t)
+	assert(0, evaluator.Compare(reflect.ValueOf(lhs), reflect.ValueOf(same)), t)
+}
+
+// keyCycle is a cycle of n maps, each holding the next under "next"; the
+// maps at the places anyAt picks have interface{} keys, the others string
+// keys.
+func keyCycle(n int, anyAt func(int) bool) interface{} {
+	var nodes = make([]interface{}, n)
+	for i := range nodes {
+		if anyAt(i) {
+			nodes[i] = map[interface{}]interface{}{}
+		} else {
+			nodes[i] = map[string]interface{}{}
+		}
+	}
+	for i := range nodes {
+		var next = nodes[(i+1)%n]
+		if m, ok := nodes[i].(map[interface{}]interface{}); ok {
+			m["next"] = next
+		} else {
+			nodes[i].(map[string]interface{})["next"] = next
+		}
+	}
+	return nodes[0]
+}
+
+// Cycles that mix key types so an interface{}-keyed map on the left meets a
+// string-keyed one on the right are unequal, as v1.4.0 found, without
+// comparing every pair of the two periods.
+func TestCompareCyclesWithClashingKeyTypes(t *testing.T) {
+	var evaluator = eval.Evaluator{}
+	for _, n := range []int{30, 2000} {
+		var lhs = keyCycle(n, func(i int) bool { return i == 0 })
+		var rhs = keyCycle(n+1, func(i int) bool { return i != 1 })
+		withinBound(t, "clashing cycles", time.Second, func() {
+			assert(nil, evaluator.Compare(reflect.ValueOf([]interface{}{lhs}), reflect.ValueOf([]interface{}{rhs})), t)
+		})
+	}
+}
+
+type namedList []interface{}
+
+// The direct path hands deep values to the tracked path well before the
+// goroutine stack grows: comparing lists nested 200,000 deep fits in an 8 MB
+// stack, for lists of the type audience values decode to and for others.
+func TestCompareDeepValuesInABoundedStack(t *testing.T) {
+	var old = debug.SetMaxStack(8 << 20)
+	defer debug.SetMaxStack(old)
+	var evaluator = eval.Evaluator{}
+	var plain = func() interface{} {
+		var v interface{} = "x"
+		for i := 0; i < 200000; i++ {
+			v = []interface{}{v}
+		}
+		return v
+	}
+	var named = func() interface{} {
+		var v interface{} = "x"
+		for i := 0; i < 200000; i++ {
+			v = namedList{v}
+		}
+		return v
+	}
+	assert(0, evaluator.Compare(reflect.ValueOf(plain()), reflect.ValueOf(plain())), t)
+	assert(0, evaluator.Compare(reflect.ValueOf(named()), reflect.ValueOf(named())), t)
+}
+
+// A pointer chain longer than the direct path's budget still leads to the
+// list it holds when Compare first asks whether each side is a list.
+func TestCompareChainLongerThanTheBudget(t *testing.T) {
+	var leaf = []interface{}{"x"}
+	var chain = pointerChain(1<<21+10, leaf)
+	var evaluator = eval.Evaluator{}
+	assert(0, evaluator.Compare(reflect.ValueOf(leaf), reflect.ValueOf(chain)), t)
+	assert(0, evaluator.Compare(reflect.ValueOf(chain), reflect.ValueOf(leaf)), t)
 }

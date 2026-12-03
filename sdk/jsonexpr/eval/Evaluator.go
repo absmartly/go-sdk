@@ -257,12 +257,17 @@ func toFloat(v reflect.Value) (float64, bool) {
 	return 0, false
 }
 
-// sessionBudget is how many steps the comparisons of one session take on the
-// direct path, which keeps no state: ordinary audience values compare there
-// as in v1.4.0, without allocating. A session that needs more, such as one
-// comparing values with cycles or many shared parts, continues on the
-// tracked path.
-const sessionBudget = 1 << 14
+// The direct path keeps no state: ordinary audience values, and lists of up
+// to about two million elements in one session, compare there as in v1.4.0,
+// without allocating. It hands over to the tracked path when a comparison
+// goes deeper than directDepth, which a cycle does at once and which keeps
+// the recursion on the goroutine stack small, or when the comparisons of
+// one session take more than sessionBudget steps, which bounds the work a
+// value with many shared parts can cost before the tracked path takes over.
+const (
+	sessionBudget = 1 << 21
+	directDepth   = 1 << 12
+)
 
 // session is the state of one Compare, or of the comparisons the in operator
 // makes between its needle and each element of a list.
@@ -303,7 +308,7 @@ func (s *session) isCollection(v reflect.Value) bool {
 func (s *session) deepEquals(lhs reflect.Value, rhs reflect.Value) bool {
 	if s.budget > 0 {
 		var budget = s.budget
-		var equal = directEquals(lhs, rhs, &budget)
+		var equal = directEquals(lhs, rhs, &budget, 0)
 		if budget >= 0 {
 			s.budget = budget
 			return equal
@@ -322,21 +327,116 @@ func trackedEquals(lhs reflect.Value, rhs reflect.Value, resolved map[resolveKey
 	var t = tracker{resolved: resolved}
 	var equal = t.run(lhs, rhs)
 	if equal && t.asymmetric {
-		// The relation is not symmetric for maps whose key types differ, so
-		// pairs joined by transitivity may hide a difference: compare again,
-		// joining only the ordered pairs actually compared.
-		t = tracker{resolved: t.resolved, ordered: true}
-		equal = t.run(lhs, rhs)
+		equal = t.orientedEquals(lhs, rhs)
 	}
 	return equal, t.resolved
 }
 
+// orientedEquals settles a comparison that met maps whose key types differ.
+// A map's keys are looked up in the other map only when its key type is
+// assignable to the other's (a map[string] matches a map[interface{}], but
+// not the other way round), so joining pairs by transitivity may have
+// skipped a pair that fails that test.
+//
+// Every pair the comparison reaches lies within a group of values it found
+// equal, so the comparison holds when, in every group, each key type of a map
+// reached from the left value is assignable to each key type of a map
+// reached from the right one. That check is linear. When it fails, an acyclic
+// value is compared again pair by pair, which costs no more than v1.4.0's
+// own walk; a cyclic one is unequal, as v1.4.0 never found a cyclic value
+// equal (it either found a difference or overflowed the stack).
+func (t *tracker) orientedEquals(lhs reflect.Value, rhs reflect.Value) bool {
+	var lreach, lcyclic = t.reach(t.roots[0])
+	var rreach, rcyclic = t.reach(t.roots[1])
+	type keyTypes struct{ lhs, rhs []reflect.Type }
+	var groups = map[int]*keyTypes{}
+	for id, key := range t.keyTypes {
+		if key == nil || (!lreach[id] && !rreach[id]) {
+			continue
+		}
+		var root = t.find(id)
+		var g = groups[root]
+		if g == nil {
+			g = &keyTypes{}
+			groups[root] = g
+		}
+		if lreach[id] {
+			g.lhs = appendType(g.lhs, key)
+		}
+		if rreach[id] {
+			g.rhs = appendType(g.rhs, key)
+		}
+	}
+	var assignable = true
+	for _, g := range groups {
+		for _, l := range g.lhs {
+			for _, r := range g.rhs {
+				if !l.AssignableTo(r) {
+					assignable = false
+				}
+			}
+		}
+	}
+	if assignable {
+		return true
+	}
+	if lcyclic || rcyclic {
+		return false
+	}
+	var exact = tracker{resolved: t.resolved, ordered: true}
+	var equal = exact.run(lhs, rhs)
+	t.resolved = exact.resolved
+	return equal
+}
+
+func appendType(types []reflect.Type, typ reflect.Type) []reflect.Type {
+	for _, have := range types {
+		if have == typ {
+			return types
+		}
+	}
+	return append(types, typ)
+}
+
+// reach marks the identities reachable from root, and reports whether one of
+// them is reachable from itself.
+func (t *tracker) reach(root int) ([]bool, bool) {
+	var reached = make([]bool, len(t.parent))
+	if root < 0 {
+		return reached, false
+	}
+	var onPath = make([]bool, len(t.parent))
+	var cyclic bool
+	type frame struct{ id, next int }
+	var stack = []frame{{root, 0}}
+	reached[root], onPath[root] = true, true
+	for len(stack) > 0 {
+		var top = &stack[len(stack)-1]
+		if top.next < len(t.children[top.id]) {
+			var child = t.children[top.id][top.next]
+			top.next++
+			if onPath[child] {
+				cyclic = true
+			} else if !reached[child] {
+				reached[child], onPath[child] = true, true
+				stack = append(stack, frame{child, 0})
+			}
+			continue
+		}
+		onPath[top.id] = false
+		stack = stack[:len(stack)-1]
+	}
+	return reached, cyclic
+}
+
 // directEquals is v1.4.0's deepEquals, one step of the budget per pair and
-// per pointer or interface followed. It reports an unequal pair as soon as
-// it finds one; when the budget runs out first its result is meaningless and
-// the caller starts again on the tracked path.
-func directEquals(lhs reflect.Value, rhs reflect.Value, budget *int) bool {
-	if *budget--; *budget < 0 {
+// per pointer or interface followed, at nesting depth. It reports an unequal
+// pair as soon as it finds one; when it runs out of budget or depth first it
+// sets the budget below zero, its result is meaningless and the caller
+// starts again on the tracked path.
+func directEquals(lhs reflect.Value, rhs reflect.Value, budget *int, depth int) bool {
+	if *budget--; *budget < 0 || depth > directDepth {
+		*budget = -1
 		return false
 	}
 	if lhs.Kind() == reflect.Interface || lhs.Kind() == reflect.Ptr {
@@ -369,12 +469,12 @@ func directEquals(lhs reflect.Value, rhs reflect.Value, budget *int) bool {
 		if lhs.Kind() == reflect.Slice && rhs.Kind() == reflect.Slice {
 			if l, ok := lhs.Interface().([]interface{}); ok {
 				if r, ok := rhs.Interface().([]interface{}); ok {
-					return directEqualsElements(l, r, budget)
+					return directEqualsElements(l, r, budget, depth)
 				}
 			}
 		}
 		for i := 0; i < lhs.Len(); i++ {
-			if !directEquals(lhs.Index(i), rhs.Index(i), budget) {
+			if !directEquals(lhs.Index(i), rhs.Index(i), budget, depth+1) {
 				return false
 			}
 		}
@@ -390,7 +490,7 @@ func directEquals(lhs reflect.Value, rhs reflect.Value, budget *int) bool {
 				return false
 			}
 			rv := rhs.MapIndex(key)
-			if !rv.IsValid() || !directEquals(iter.Value(), rv, budget) {
+			if !rv.IsValid() || !directEquals(iter.Value(), rv, budget, depth+1) {
 				return false
 			}
 		}
@@ -405,9 +505,9 @@ func directEquals(lhs reflect.Value, rhs reflect.Value, budget *int) bool {
 
 // directEqualsElements is directEquals on the elements of two lists of the
 // type audience values decode to.
-func directEqualsElements(lhs []interface{}, rhs []interface{}, budget *int) bool {
+func directEqualsElements(lhs []interface{}, rhs []interface{}, budget *int, depth int) bool {
 	for i := range lhs {
-		if !directEquals(reflect.ValueOf(lhs[i]), reflect.ValueOf(rhs[i]), budget) {
+		if !directEquals(reflect.ValueOf(lhs[i]), reflect.ValueOf(rhs[i]), budget, depth+1) {
 			return false
 		}
 	}
@@ -568,9 +668,16 @@ type tracker struct {
 	ordered    bool
 	pairs      map[[2]int]bool
 	asymmetric bool
+	// For orientedEquals: the identities of the two values compared, the
+	// lists and maps found inside each identity, and the key type of each
+	// non-empty map.
+	roots    [2]int
+	children [][]int
+	keyTypes []reflect.Type
 }
 
 func (t *tracker) run(lhs reflect.Value, rhs reflect.Value) bool {
+	t.roots = [2]int{-1, -1}
 	t.stack = append(t.stack, tracked{lhs: lhs, rhs: rhs, lhsParent: -1, rhsParent: -1})
 	for len(t.stack) > 0 {
 		var top = t.stack[len(t.stack)-1]
@@ -593,6 +700,12 @@ func (t *tracker) step(p tracked) bool {
 		return equal
 	}
 	var lid, rid = t.node(lhs, l.box, p.lhs, p.lhsParent, p), t.node(rhs, r.box, p.rhs, p.rhsParent, p)
+	if p.lhsParent < 0 {
+		t.roots = [2]int{lid, rid}
+	} else {
+		t.children[p.lhsParent] = append(t.children[p.lhsParent], lid)
+		t.children[p.rhsParent] = append(t.children[p.rhsParent], rid)
+	}
 	if t.joined(lid, rid) {
 		return true
 	}
@@ -661,12 +774,17 @@ func (t *tracker) node(v reflect.Value, box reflect.Value, source reflect.Value,
 	}
 	var id = t.fresh()
 	t.ids[key] = id
+	if v.Kind() == reflect.Map && v.Len() > 0 {
+		t.keyTypes[id] = v.Type().Key()
+	}
 	return id
 }
 
 func (t *tracker) fresh() int {
 	var id = len(t.parent)
 	t.parent = append(t.parent, id)
+	t.children = append(t.children, nil)
+	t.keyTypes = append(t.keyTypes, nil)
 	return id
 }
 
