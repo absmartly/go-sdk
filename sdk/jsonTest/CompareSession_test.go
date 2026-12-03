@@ -838,3 +838,81 @@ func TestCompareSharedGoValuesRepeatedly(t *testing.T) {
 		}
 	}
 }
+
+type bigPair struct{ A, B int }
+
+type remembered struct {
+	Pad    []*int
+	A, B   []*int
+	hidden [2]interface{}
+}
+
+// Once the direct path remembers pairs, it tells apart slices that share a
+// backing array but differ in length, and values without an address of
+// their own, as reflect.DeepEqual does.
+func TestCompareRememberedPairsKeepTheirLengthAndIdentity(t *testing.T) {
+	var build = func(last int, hidden int) remembered {
+		var v = remembered{Pad: make([]*int, 80)}
+		for i := range v.Pad {
+			v.Pad[i] = new(int)
+		}
+		var p = make([]*int, 100)
+		for i := range p {
+			p[i] = new(int)
+		}
+		*p[99] = last
+		v.A, v.B = p[:99], p
+		v.hidden = [2]interface{}{bigPair{1, 1}, bigPair{2, hidden}}
+		return v
+	}
+	var evaluator = eval.Evaluator{}
+	var compare = func(lhs, rhs remembered) interface{} {
+		return evaluator.Compare(reflect.ValueOf([]interface{}{lhs}), reflect.ValueOf([]interface{}{rhs}))
+	}
+	assert(0, compare(build(1, 2), build(1, 2)), t)
+	assert(nil, compare(build(1, 2), build(1, 3)), t)
+	// Without the unexported boxes, which have no address and hand the
+	// comparison to the tracked path, the slices are compared directly.
+	var direct = func(last int) remembered {
+		var v = build(last, 2)
+		v.hidden = [2]interface{}{}
+		return v
+	}
+	assert(0, compare(direct(1), direct(1)), t)
+	assert(nil, compare(direct(1), direct(2)), t)
+}
+
+type smallBox struct{ ID int }
+
+type withOptional struct {
+	Items    []*int
+	Manager  *int
+	Children []interface{}
+}
+
+// Boxed values no larger than a pointer and nil pointers are compared
+// without being remembered, so they keep the direct path past its first
+// 64 remembered pairs and allocate nothing.
+func TestCompareSmallBoxesAndNilPointersStayDirect(t *testing.T) {
+	var build = func(manager *int) interface{} {
+		var v = withOptional{Items: make([]*int, 100), Manager: manager, Children: make([]interface{}, 1000)}
+		for i := range v.Items {
+			v.Items[i] = new(int)
+		}
+		for i := range v.Children {
+			v.Children[i] = smallBox{i}
+		}
+		return []interface{}{v}
+	}
+	var evaluator = eval.Evaluator{}
+	var lhs, rhs = reflect.ValueOf(build(nil)), reflect.ValueOf(build(nil))
+	assert(0, evaluator.Compare(lhs, rhs), t)
+	assert(nil, evaluator.Compare(lhs, reflect.ValueOf(build(new(int)))), t)
+	if allocs := testing.AllocsPerRun(20, func() { evaluator.Compare(lhs, rhs) }); allocs > 20 {
+		t.Errorf("comparing small boxes past the remembered pairs allocated %v times", allocs)
+	}
+	var other = reflect.ValueOf(build(new(int)))
+	if allocs := testing.AllocsPerRun(20, func() { evaluator.Compare(lhs, other) }); allocs > 20 {
+		t.Errorf("comparing a nil pointer past the remembered pairs allocated %v times", allocs)
+	}
+}

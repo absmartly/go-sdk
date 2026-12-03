@@ -607,10 +607,12 @@ func directStrict(lhs reflect.Value, rhs reflect.Value, budget *int, st *strictS
 			return lhs.IsNil() == rhs.IsNil()
 		}
 		// A struct or array held by value is identified by the interface's
-		// data word, as on the tracked path.
+		// data word, as on the tracked path. One no larger than a pointer is
+		// stored in the word itself, holds no value that can be shared more
+		// than once per path, and is compared without being remembered.
 		var lbox, rbox = lhs, rhs
 		lhs, rhs = lhs.Elem(), rhs.Elem()
-		if k := lhs.Kind(); k == reflect.Struct || k == reflect.Array {
+		if k := lhs.Kind(); (k == reflect.Struct || k == reflect.Array) && lhs.Type().Size() > unsafe.Sizeof(uintptr(0)) {
 			if done, equal := st.visit(strictVisit{uintptr(boxWord(lbox)), uintptr(boxWord(rbox)), lhs.Type(), -2}, budget); done {
 				return equal
 			}
@@ -619,6 +621,9 @@ func directStrict(lhs reflect.Value, rhs reflect.Value, budget *int, st *strictS
 	case reflect.Ptr:
 		if lhs.Pointer() == rhs.Pointer() {
 			return true
+		}
+		if lhs.IsNil() || rhs.IsNil() {
+			return false
 		}
 		if done, equal := st.visit(strictVisit{lhs.Pointer(), rhs.Pointer(), lhs.Type(), -1}, budget); done {
 			return equal
