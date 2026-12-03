@@ -126,6 +126,40 @@ func TestCompareMediumCollectionsDoNotAllocate(t *testing.T) {
 	if allocs := testing.AllocsPerRun(20, func() { evaluator.Compare(lhs, rhs) }); allocs != 0 {
 		t.Errorf("comparing a struct of %d strings allocated %v times", len(tags), allocs)
 	}
+	// A struct of 2,000 structs, none shared, stays on the direct path.
+	type item struct {
+		Name  string
+		Score int
+		Tags  []string
+	}
+	var order = func() interface{} {
+		var items = make([]item, 2000)
+		for i := range items {
+			items[i] = item{Name: "n", Score: i, Tags: []string{"a", "b"}}
+		}
+		return struct {
+			ID    string
+			Items []item
+		}{"o", items}
+	}
+	lhs, rhs = reflect.ValueOf([]interface{}{order()}), reflect.ValueOf([]interface{}{order()})
+	assert(0, evaluator.Compare(lhs, rhs), t)
+	if allocs := testing.AllocsPerRun(20, func() { evaluator.Compare(lhs, rhs) }); allocs != 0 {
+		t.Errorf("comparing a struct of 2,000 structs allocated %v times", allocs)
+	}
+	// A struct of 40 pointers is compared without remembering them.
+	var pointers40 = func() interface{} {
+		var v = make([]*item, 40)
+		for i := range v {
+			v[i] = &item{Name: "n", Score: i}
+		}
+		return struct{ P []*item }{v}
+	}
+	lhs, rhs = reflect.ValueOf([]interface{}{pointers40()}), reflect.ValueOf([]interface{}{pointers40()})
+	assert(0, evaluator.Compare(lhs, rhs), t)
+	if allocs := testing.AllocsPerRun(20, func() { evaluator.Compare(lhs, rhs) }); allocs != 0 {
+		t.Errorf("comparing a struct of 40 pointers allocated %v times", allocs)
+	}
 }
 
 // Comparing maps whose key types differ is not symmetric, as in v1.4.0, and
@@ -755,11 +789,17 @@ func TestCompareSharedGoValuesRepeatedly(t *testing.T) {
 	}
 	var evaluator = eval.Evaluator{}
 	for name, build := range map[string]func() interface{}{"pointers": pointers, "fields": fields} {
-		var lhs, rhs = reflect.ValueOf(build()), reflect.ValueOf(build())
-		withinBound(t, name, time.Second, func() {
-			for i := 0; i < 200; i++ {
-				assert(0, evaluator.Compare(lhs, rhs), t)
+		for _, inList := range []bool{false, true} {
+			var l, r = build(), build()
+			if inList {
+				l, r = []interface{}{"x", l}, []interface{}{"x", r}
 			}
-		})
+			var lhs, rhs = reflect.ValueOf(l), reflect.ValueOf(r)
+			withinBound(t, name, time.Second, func() {
+				for i := 0; i < 200; i++ {
+					assert(0, evaluator.Compare(lhs, rhs), t)
+				}
+			})
+		}
 	}
 }

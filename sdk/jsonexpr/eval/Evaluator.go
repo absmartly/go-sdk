@@ -267,7 +267,7 @@ func toFloat(v reflect.Value) (float64, bool) {
 const (
 	sessionBudget = 1 << 21
 	directDepth   = 1 << 12
-	strictSteps   = 1 << 10
+	strictSteps   = 1 << 6
 )
 
 // session is the state of one Compare, or of the comparisons the in operator
@@ -332,8 +332,8 @@ func (s *session) deepEquals(lhs reflect.Value, rhs reflect.Value) bool {
 // nesting cannot overflow the stack or take super-linear time.
 func (s *session) strictEquals(lhs reflect.Value, rhs reflect.Value) bool {
 	if s.budget > 0 {
-		var budget, steps = s.budget, strictSteps
-		var equal = directStrict(lhs, rhs, &budget, &steps, 0)
+		var budget, st = s.budget, strictState{steps: strictSteps}
+		var equal = directStrict(lhs, rhs, &budget, &st, 0)
 		if budget >= 0 {
 			s.budget = budget
 			return equal
@@ -527,19 +527,50 @@ func directEquals(lhs reflect.Value, rhs reflect.Value, budget *int, depth int) 
 	if lhs.Kind() != rhs.Kind() {
 		return false
 	}
-	var steps = strictSteps
-	return directStrict(lhs, rhs, budget, &steps, depth+1)
+	var st = strictState{steps: strictSteps}
+	return directStrict(lhs, rhs, budget, &st, depth+1)
+}
+
+// strictState is what directStrict remembers across one comparison: how many
+// more pointers, interfaces, maps and lists of such values it may enter
+// before it remembers the pairs it enters, as reflect.DeepEqual does from the
+// start, so a value whose parts are shared costs no more than once each,
+// while small values allocate nothing.
+type strictState struct {
+	steps   int
+	visited map[strictVisit]bool
+}
+
+type strictVisit struct {
+	lhs, rhs uintptr
+	typ      reflect.Type
+	length   int
+}
+
+// seen reports whether the pair, identified by key, was entered before in
+// this comparison once the state remembers pairs, and records it otherwise.
+// A pair entered before is either still being compared or compared equal,
+// as a difference ends the comparison, so it is taken as equal, as
+// reflect.DeepEqual takes it.
+func (st *strictState) seen(key strictVisit) bool {
+	if st.steps--; st.steps >= 0 || key.lhs == 0 || key.rhs == 0 {
+		return false
+	}
+	if st.visited[key] {
+		return true
+	}
+	if st.visited == nil {
+		st.visited = map[strictVisit]bool{}
+	}
+	st.visited[key] = true
+	return false
 }
 
 // directStrict is reflect.DeepEqual on the direct path: the same results,
 // with the budget and depth of directEquals, so a value it cannot finish
-// goes to the tracked path instead of growing the stack. reflect.DeepEqual
-// remembers what it visits, so shared parts never cost it more than once:
-// the direct path also hands over after strictSteps values, not counting the
-// elements of lists of scalars, which it compares in place.
-func directStrict(lhs reflect.Value, rhs reflect.Value, budget *int, steps *int, depth int) bool {
-	*steps--
-	if *budget--; *budget < 0 || *steps < 0 || depth > directDepth {
+// goes to the tracked path instead of growing the stack.
+func directStrict(lhs reflect.Value, rhs reflect.Value, budget *int, st *strictState, depth int) bool {
+	if *budget--; *budget < 0 || depth > directDepth {
 		*budget = -1
 		return false
 	}
@@ -554,17 +585,32 @@ func directStrict(lhs reflect.Value, rhs reflect.Value, budget *int, steps *int,
 		if lhs.IsNil() || rhs.IsNil() {
 			return lhs.IsNil() == rhs.IsNil()
 		}
-		return directStrict(lhs.Elem(), rhs.Elem(), budget, steps, depth+1)
+		// A struct or array held by value is identified by the interface's
+		// data word, as on the tracked path.
+		var lbox, rbox = lhs, rhs
+		lhs, rhs = lhs.Elem(), rhs.Elem()
+		if k := lhs.Kind(); k == reflect.Struct || k == reflect.Array {
+			if st.seen(strictVisit{uintptr(boxWord(lbox)), uintptr(boxWord(rbox)), lhs.Type(), -2}) {
+				return true
+			}
+		}
+		return directStrict(lhs, rhs, budget, st, depth+1)
 	case reflect.Ptr:
 		if lhs.Pointer() == rhs.Pointer() {
 			return true
 		}
-		return directStrict(lhs.Elem(), rhs.Elem(), budget, steps, depth+1)
+		if st.seen(strictVisit{lhs.Pointer(), rhs.Pointer(), lhs.Type(), -1}) {
+			return true
+		}
+		return directStrict(lhs.Elem(), rhs.Elem(), budget, st, depth+1)
 	case reflect.Slice:
 		if lhs.IsNil() != rhs.IsNil() || lhs.Len() != rhs.Len() {
 			return false
 		}
 		if lhs.Pointer() == rhs.Pointer() {
+			return true
+		}
+		if composite(lhs.Type().Elem().Kind()) && st.seen(strictVisit{lhs.Pointer(), rhs.Pointer(), lhs.Type(), lhs.Len()}) {
 			return true
 		}
 		fallthrough
@@ -580,14 +626,14 @@ func directStrict(lhs reflect.Value, rhs reflect.Value, budget *int, steps *int,
 			return strictLeaves(lhs, rhs, n)
 		}
 		for i := 0; i < lhs.Len(); i++ {
-			if !directStrict(lhs.Index(i), rhs.Index(i), budget, steps, depth+1) {
+			if !directStrict(lhs.Index(i), rhs.Index(i), budget, st, depth+1) {
 				return false
 			}
 		}
 		return true
 	case reflect.Struct:
 		for i, n := 0, lhs.NumField(); i < n; i++ {
-			if !directStrict(lhs.Field(i), rhs.Field(i), budget, steps, depth+1) {
+			if !directStrict(lhs.Field(i), rhs.Field(i), budget, st, depth+1) {
 				return false
 			}
 		}
@@ -599,10 +645,13 @@ func directStrict(lhs reflect.Value, rhs reflect.Value, budget *int, steps *int,
 		if lhs.Pointer() == rhs.Pointer() {
 			return true
 		}
+		if st.seen(strictVisit{lhs.Pointer(), rhs.Pointer(), lhs.Type(), -1}) {
+			return true
+		}
 		var iter = lhs.MapRange()
 		for iter.Next() {
 			var rv = rhs.MapIndex(iter.Key())
-			if !rv.IsValid() || !directStrict(iter.Value(), rv, budget, steps, depth+1) {
+			if !rv.IsValid() || !directStrict(iter.Value(), rv, budget, st, depth+1) {
 				return false
 			}
 		}
