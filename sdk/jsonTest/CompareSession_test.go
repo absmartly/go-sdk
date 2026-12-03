@@ -113,6 +113,19 @@ func TestCompareMediumCollectionsDoNotAllocate(t *testing.T) {
 			t.Errorf("comparing %d elements allocated %v times", len(data), allocs)
 		}
 	}
+	// A Go struct holding a long list of strings, compared in place. It is
+	// in a list, as Compare's zero check on a struct itself allocates in
+	// some Go versions' reflect.Value.IsZero.
+	var tags = make([]string, 5000)
+	for i := range tags {
+		tags[i] = "t"
+	}
+	var lhs = reflect.ValueOf([]interface{}{struct{ Tags []string }{tags}})
+	var rhs = reflect.ValueOf([]interface{}{struct{ Tags []string }{append([]string(nil), tags...)}})
+	assert(0, evaluator.Compare(lhs, rhs), t)
+	if allocs := testing.AllocsPerRun(20, func() { evaluator.Compare(lhs, rhs) }); allocs != 0 {
+		t.Errorf("comparing a struct of %d strings allocated %v times", len(tags), allocs)
+	}
 }
 
 // Comparing maps whose key types differ is not symmetric, as in v1.4.0, and
@@ -561,7 +574,7 @@ func TestCompareSharedStructsAndArrays(t *testing.T) {
 			return hold(v)
 		}
 		for _, n := range []int{26, 40} {
-			withinBound(t, name, 5*time.Second, func() {
+			withinBound(t, name, time.Second, func() {
 				assert(0, evaluator.Compare(reflect.ValueOf(shared(n)), reflect.ValueOf(shared(n))), t)
 				assert(0, evaluator.Compare(reflect.ValueOf(trackedDepth(shared(n))), reflect.ValueOf(trackedDepth(shared(n)))), t)
 			})
@@ -714,4 +727,39 @@ func TestCompareTypedScalarListsInStructs(t *testing.T) {
 	}
 	var nan = copyOf(func(v *typedLists) { v.F[0] = math.NaN() })
 	assert(nil, evaluator.Compare(reflect.ValueOf(nan), reflect.ValueOf(nan)), t)
+}
+
+type sharedNode struct {
+	L, R *sharedNode
+	V    interface{}
+}
+
+// A Go value whose levels reuse one part through two pointers or fields
+// hands over from the direct path early, as reflect.DeepEqual remembers what
+// it visits: 200 comparisons of a 30-level value take microseconds each, not
+// the direct path's whole budget.
+func TestCompareSharedGoValuesRepeatedly(t *testing.T) {
+	var pointers = func() interface{} {
+		var v = &sharedNode{V: "leaf"}
+		for i := 0; i < 30; i++ {
+			v = &sharedNode{L: v, R: v}
+		}
+		return v
+	}
+	var fields = func() interface{} {
+		var v interface{} = "leaf"
+		for i := 0; i < 30; i++ {
+			v = sharedPair{A: v, B: v}
+		}
+		return v
+	}
+	var evaluator = eval.Evaluator{}
+	for name, build := range map[string]func() interface{}{"pointers": pointers, "fields": fields} {
+		var lhs, rhs = reflect.ValueOf(build()), reflect.ValueOf(build())
+		withinBound(t, name, time.Second, func() {
+			for i := 0; i < 200; i++ {
+				assert(0, evaluator.Compare(lhs, rhs), t)
+			}
+		})
+	}
 }

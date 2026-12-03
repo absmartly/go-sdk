@@ -267,6 +267,7 @@ func toFloat(v reflect.Value) (float64, bool) {
 const (
 	sessionBudget = 1 << 21
 	directDepth   = 1 << 12
+	strictSteps   = 1 << 10
 )
 
 // session is the state of one Compare, or of the comparisons the in operator
@@ -331,8 +332,8 @@ func (s *session) deepEquals(lhs reflect.Value, rhs reflect.Value) bool {
 // nesting cannot overflow the stack or take super-linear time.
 func (s *session) strictEquals(lhs reflect.Value, rhs reflect.Value) bool {
 	if s.budget > 0 {
-		var budget = s.budget
-		var equal = directStrict(lhs, rhs, &budget, 0)
+		var budget, steps = s.budget, strictSteps
+		var equal = directStrict(lhs, rhs, &budget, &steps, 0)
 		if budget >= 0 {
 			s.budget = budget
 			return equal
@@ -526,14 +527,19 @@ func directEquals(lhs reflect.Value, rhs reflect.Value, budget *int, depth int) 
 	if lhs.Kind() != rhs.Kind() {
 		return false
 	}
-	return directStrict(lhs, rhs, budget, depth+1)
+	var steps = strictSteps
+	return directStrict(lhs, rhs, budget, &steps, depth+1)
 }
 
 // directStrict is reflect.DeepEqual on the direct path: the same results,
 // with the budget and depth of directEquals, so a value it cannot finish
-// goes to the tracked path instead of growing the stack.
-func directStrict(lhs reflect.Value, rhs reflect.Value, budget *int, depth int) bool {
-	if *budget--; *budget < 0 || depth > directDepth {
+// goes to the tracked path instead of growing the stack. reflect.DeepEqual
+// remembers what it visits, so shared parts never cost it more than once:
+// the direct path also hands over after strictSteps values, not counting the
+// elements of lists of scalars, which it compares in place.
+func directStrict(lhs reflect.Value, rhs reflect.Value, budget *int, steps *int, depth int) bool {
+	*steps--
+	if *budget--; *budget < 0 || *steps < 0 || depth > directDepth {
 		*budget = -1
 		return false
 	}
@@ -548,12 +554,12 @@ func directStrict(lhs reflect.Value, rhs reflect.Value, budget *int, depth int) 
 		if lhs.IsNil() || rhs.IsNil() {
 			return lhs.IsNil() == rhs.IsNil()
 		}
-		return directStrict(lhs.Elem(), rhs.Elem(), budget, depth+1)
+		return directStrict(lhs.Elem(), rhs.Elem(), budget, steps, depth+1)
 	case reflect.Ptr:
 		if lhs.Pointer() == rhs.Pointer() {
 			return true
 		}
-		return directStrict(lhs.Elem(), rhs.Elem(), budget, depth+1)
+		return directStrict(lhs.Elem(), rhs.Elem(), budget, steps, depth+1)
 	case reflect.Slice:
 		if lhs.IsNil() != rhs.IsNil() || lhs.Len() != rhs.Len() {
 			return false
@@ -574,14 +580,14 @@ func directStrict(lhs reflect.Value, rhs reflect.Value, budget *int, depth int) 
 			return strictLeaves(lhs, rhs, n)
 		}
 		for i := 0; i < lhs.Len(); i++ {
-			if !directStrict(lhs.Index(i), rhs.Index(i), budget, depth+1) {
+			if !directStrict(lhs.Index(i), rhs.Index(i), budget, steps, depth+1) {
 				return false
 			}
 		}
 		return true
 	case reflect.Struct:
 		for i, n := 0, lhs.NumField(); i < n; i++ {
-			if !directStrict(lhs.Field(i), rhs.Field(i), budget, depth+1) {
+			if !directStrict(lhs.Field(i), rhs.Field(i), budget, steps, depth+1) {
 				return false
 			}
 		}
@@ -596,7 +602,7 @@ func directStrict(lhs reflect.Value, rhs reflect.Value, budget *int, depth int) 
 		var iter = lhs.MapRange()
 		for iter.Next() {
 			var rv = rhs.MapIndex(iter.Key())
-			if !rv.IsValid() || !directStrict(iter.Value(), rv, budget, depth+1) {
+			if !rv.IsValid() || !directStrict(iter.Value(), rv, budget, steps, depth+1) {
 				return false
 			}
 		}
