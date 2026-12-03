@@ -920,3 +920,19 @@ func TestCompareSmallBoxesAndNilPointersStayDirect(t *testing.T) {
 		t.Errorf("comparing with a nil pointer past the remembered pairs allocated %v times", allocs)
 	}
 }
+
+// Arrays shared at alternating boxing levels (an array in an interface, an
+// array inside an array) match through contains in time linear in their
+// levels.
+func TestMembershipSharedArraysAtAlternatingBoxingLevels(t *testing.T) {
+	var box = func(x interface{}) [2]interface{} { return [2]interface{}{x, x} }
+	var pair = func(x interface{}) interface{} { return [2][2]interface{}{box(x), box(x)} }
+	var haystack, needle interface{} = "leaf", box("leaf")
+	for i := 0; i < 40; i++ {
+		haystack, needle = pair(haystack), pair(needle)
+	}
+	haystack = box(haystack)
+	withinBound(t, "contains", time.Second, func() {
+		assert(true, jsonexpr.EvaluateBooleanExpr(membershipExpr("contains"), map[string]interface{}{"h": []interface{}{haystack}, "n": needle}), t)
+	})
+}
