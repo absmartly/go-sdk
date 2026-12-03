@@ -1055,6 +1055,13 @@ func (t *tracker) step(p tracked) bool {
 		return true
 	}
 	if kind == pairList {
+		if lhs.Kind() == reflect.Slice && rhs.Kind() == reflect.Slice {
+			if l, ok := lhs.Interface().([]interface{}); ok {
+				if r, ok := rhs.Interface().([]interface{}); ok {
+					return t.pushElements(l, r, lid, rid, at)
+				}
+			}
+		}
 		for i := lhs.Len() - 1; i >= 0; i-- {
 			var le, re = lhs.Index(i), rhs.Index(i)
 			if equal, ok := inline(le, re, false); ok {
@@ -1084,6 +1091,63 @@ func (t *tracker) step(p tracked) bool {
 	}
 	return true
 }
+
+// pushElements is step's loop over two lists of the type audience values
+// decode to: an element pair that holds no other values is compared at
+// once, as directEquals does, and only the others are pushed.
+func (t *tracker) pushElements(lhs []interface{}, rhs []interface{}, lid int, rid int, at int) bool {
+	for i := len(lhs) - 1; i >= 0; i-- {
+		var le, re = lhs[i], rhs[i]
+		if equal, ok := leafEquals(le, re); ok {
+			if !equal {
+				return false
+			}
+			continue
+		}
+		t.stack = append(t.stack, tracked{lhs: reflect.ValueOf(lhs).Index(i), rhs: reflect.ValueOf(rhs).Index(i),
+			lhsParent: lid, rhsParent: rid, index: i, up: at})
+	}
+	return true
+}
+
+// leaf reports whether v, an element of an audience list, holds no other
+// values.
+func leaf(v interface{}) bool {
+	switch v.(type) {
+	case nil, string, float64, bool, int, int64, json.Number:
+		return true
+	}
+	return false
+}
+
+// leafEquals compares two audience list elements in place when each is a
+// leaf, or a list of up to leafListLength leaves: such a list cannot be part
+// of a cycle or share parts that matter, so it needs no identity. ok is
+// false when the elements need a step.
+func leafEquals(lhs interface{}, rhs interface{}) (equal bool, ok bool) {
+	if leaf(lhs) && leaf(rhs) {
+		var budget = 2
+		return directEquals(reflect.ValueOf(lhs), reflect.ValueOf(rhs), &budget, 0), true
+	}
+	var l, lok = lhs.([]interface{})
+	var r, rok = rhs.([]interface{})
+	if !lok || !rok || len(l) > leafListLength {
+		return false, false
+	}
+	if len(l) != len(r) {
+		return false, true
+	}
+	for i := range l {
+		if !leaf(l[i]) || !leaf(r[i]) {
+			return false, false
+		}
+	}
+	var budget = 2*len(l) + 2
+	return directEqualsElements(l, r, &budget, 0), true
+}
+
+// leafListLength is the longest list of leaves leafEquals compares in place.
+const leafListLength = 64
 
 // node is the identity of the list or map v, reached from source; box is
 // the interface that holds v, and parent the identity of the list or map

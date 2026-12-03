@@ -390,6 +390,25 @@ func TestCompareFlatListsPastTheBudget(t *testing.T) {
 	}
 	rhs[n-1] = -1.0
 	assert(nil, evaluator.Compare(reflect.ValueOf(lhs), reflect.ValueOf(rhs)), t)
+	rhs[n-1], rhs[n/2] = float64(n-1), -1.0
+	assert(nil, evaluator.Compare(reflect.ValueOf(lhs), reflect.ValueOf(rhs)), t)
+	rhs[n/2] = float64(n / 2)
+
+	// A list of short lists of scalars, as audience values decode to, is
+	// compared in place too.
+	var nestedL, nestedR = make([]interface{}, n), make([]interface{}, n)
+	for i := range nestedL {
+		nestedL[i], nestedR[i] = []interface{}{float64(i), "x"}, []interface{}{float64(i), "x"}
+	}
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	assert(0, evaluator.Compare(reflect.ValueOf(nestedL), reflect.ValueOf(nestedR)), t)
+	runtime.ReadMemStats(&after)
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 1<<20 {
+		t.Errorf("comparing two lists of %d short lists allocated %d bytes", n, allocated)
+	}
+	nestedR[n/2] = []interface{}{float64(n / 2), "y"}
+	assert(nil, evaluator.Compare(reflect.ValueOf(nestedL), reflect.ValueOf(nestedR)), t)
 }
 
 type pairStruct struct {
@@ -438,4 +457,44 @@ func TestCompareStructsOnTheTrackedPath(t *testing.T) {
 			t.Errorf("case %d direct: %v, want %v", i, direct, c.want)
 		}
 	}
+}
+
+// Short lists of scalars inside a list, past the direct path: different
+// lengths and a difference anywhere, also in a list longer than those
+// compared in place, are found.
+func TestCompareShortListsOnTheTrackedPath(t *testing.T) {
+	var long = func(last float64) []interface{} {
+		var l = make([]interface{}, 100)
+		for i := range l {
+			l[i] = float64(i)
+		}
+		l[99] = last
+		return l
+	}
+	var cases = []struct {
+		lhs, rhs []interface{}
+		want     interface{}
+	}{
+		{[]interface{}{[]interface{}{1.0, 2.0}}, []interface{}{[]interface{}{1.0, 2.0}}, 0},
+		{[]interface{}{[]interface{}{1.0, 2.0}}, []interface{}{[]interface{}{1.0}}, nil},
+		{[]interface{}{[]interface{}{1.0}}, []interface{}{[]interface{}{1.0, 2.0}}, nil},
+		{[]interface{}{[]interface{}{1.0, 2.0}}, []interface{}{[]interface{}{1.0, 3.0}}, nil},
+		{[]interface{}{long(1)}, []interface{}{long(1)}, 0},
+		{[]interface{}{long(1)}, []interface{}{long(2)}, nil},
+	}
+	var evaluator = eval.Evaluator{}
+	for i, c := range cases {
+		var got = evaluator.Compare(reflect.ValueOf(trackedDepth(c.lhs)), reflect.ValueOf(trackedDepth(c.rhs)))
+		if !reflect.DeepEqual(got, c.want) {
+			t.Errorf("case %d: %v, want %v", i, got, c.want)
+		}
+	}
+	// A list of long lists of scalars still pushes them, so the comparison
+	// can find a difference in the last one after many equal ones.
+	var many, other = make([]interface{}, 2000), make([]interface{}, 2000)
+	for i := range many {
+		many[i], other[i] = long(1), long(1)
+	}
+	other[1999] = long(2)
+	assert(nil, evaluator.Compare(reflect.ValueOf(trackedDepth(many)), reflect.ValueOf(trackedDepth(other))), t)
 }
