@@ -915,4 +915,8 @@ func TestCompareSmallBoxesAndNilPointersStayDirect(t *testing.T) {
 	if allocs := testing.AllocsPerRun(20, func() { evaluator.Compare(lhs, other) }); allocs > 20 {
 		t.Errorf("comparing a nil pointer past the remembered pairs allocated %v times", allocs)
 	}
+	assert(nil, evaluator.Compare(other, lhs), t)
+	if allocs := testing.AllocsPerRun(20, func() { evaluator.Compare(other, lhs) }); allocs > 20 {
+		t.Errorf("comparing with a nil pointer past the remembered pairs allocated %v times", allocs)
+	}
 }
