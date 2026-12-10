@@ -281,7 +281,7 @@ const (
 	sessionBudget = 1 << 21
 	directDepth   = 1 << 12
 	strictSteps   = 1 << 6
-	orderedSteps  = 1 << 16
+	orderedSteps  = 1 << 14
 )
 
 // session is the state of one Compare, or of the comparisons the in operator
