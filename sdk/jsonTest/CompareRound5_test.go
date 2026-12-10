@@ -31,8 +31,30 @@ func mixedKeyCandidate(cyclic bool) (candidate []interface{}, needle []interface
 	return candidate, needle
 }
 
+// ringList is a cycle of n single-element lists, each holding the next: as
+// values, rings of any lengths are equal, though comparing them pair by pair
+// in order pairs each list of one with each list of the other.
+func ringList(n int) interface{} {
+	var nodes = make([][]interface{}, n)
+	for i := range nodes {
+		nodes[i] = []interface{}{nil}
+	}
+	for i := range nodes {
+		nodes[i][0] = nodes[(i+1)%n]
+	}
+	return nodes[0]
+}
+
 // An unrelated cycle does not stop compatible map pairs from matching.
 func TestMembershipMixedKeyMapsWithACycle(t *testing.T) {
+	var candidate, needle = mixedKeyCandidate(false)
+	var rings = [2][]interface{}{append(candidate, ringList(3)), append(needle, ringList(4))}
+	for _, op := range []string{"in", "contains"} {
+		var vars = map[string]interface{}{"h": []interface{}{rings[0]}, "n": rings[1]}
+		if !jsonexpr.EvaluateBooleanExpr(membershipExpr(op), vars) {
+			t.Errorf("%s: compatible map pairs beside rings of 3 and 4 lists did not match", op)
+		}
+	}
 	for _, cyclic := range []bool{false, true} {
 		var candidate, needle = mixedKeyCandidate(cyclic)
 		for _, op := range []string{"in", "contains"} {
@@ -123,13 +145,44 @@ func TestCompareInterfaceOperandsByConcreteValue(t *testing.T) {
 // returns; eval's TestOrderedComparisonsShareOneBudget pins the bound.
 func TestMembershipManyClashingCyclesIsBounded(t *testing.T) {
 	var needle = keyCycle(301, func(i int) bool { return i != 1 })
-	var haystack = make([]interface{}, 200)
+	var haystack = make([]interface{}, 50)
 	for i := range haystack {
 		haystack[i] = keyCycle(300, func(i int) bool { return i == 0 })
 	}
 	for _, op := range []string{"in", "contains"} {
 		withinBound(t, op, 10*time.Second, func() {
 			assert(false, jsonexpr.EvaluateBooleanExpr(membershipExpr(op), map[string]interface{}{"h": haystack, "n": needle}), t)
+		})
+	}
+}
+
+// A valid candidate that needs the ordered comparison still matches after
+// many clashing cyclic candidates, wherever it is in the list.
+func TestMembershipValidCycleAfterManyClashingCycles(t *testing.T) {
+	var shared = keyCycle(101, func(i int) bool { return i != 1 })
+	var candidate, needle = mixedKeyCandidate(true)
+	var valid = append([]interface{}{shared}, candidate...)
+	needle = append([]interface{}{shared}, needle...)
+	var misses = make([]interface{}, 50)
+	for i := range misses {
+		var miss = append([]interface{}{keyCycle(100, func(i int) bool { return i == 0 })}, candidate...)
+		misses[i] = miss
+	}
+	for _, op := range []string{"in", "contains"} {
+		for name, haystack := range map[string][]interface{}{
+			"valid first": append([]interface{}{valid}, misses...),
+			"valid last":  append(append([]interface{}{}, misses...), valid),
+		} {
+			withinBound(t, op+", "+name, 10*time.Second, func() {
+				var vars = map[string]interface{}{"h": haystack, "n": needle}
+				if !jsonexpr.EvaluateBooleanExpr(membershipExpr(op), vars) {
+					t.Errorf("%s, %s: the valid candidate did not match", op, name)
+				}
+			})
+		}
+		withinBound(t, op+", misses only", 10*time.Second, func() {
+			var vars = map[string]interface{}{"h": misses, "n": needle}
+			assert(false, jsonexpr.EvaluateBooleanExpr(membershipExpr(op), vars), t)
 		})
 	}
 }

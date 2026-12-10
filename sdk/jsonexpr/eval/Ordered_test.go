@@ -28,23 +28,22 @@ func orderedCycle(n int, anyAt func(int) bool) interface{} {
 	return nodes[0]
 }
 
-// The pair-by-pair comparisons of cyclic values share one budget across a
-// session, so the in operator's needle against many candidates costs no more
-// than orderedSteps pairs in all.
-func TestOrderedComparisonsShareOneBudget(t *testing.T) {
-	var e Evaluator
-	var needle = reflect.ValueOf([]interface{}{orderedCycle(301, func(i int) bool { return i != 1 })})
-	var s = session{budget: sessionBudget}
-	for i := 0; i < 50; i++ {
-		var candidate = reflect.ValueOf([]interface{}{orderedCycle(300, func(i int) bool { return i == 0 })})
-		if result := e.compare(candidate, needle, &s); result != nil {
-			t.Fatalf("clashing cycles compared %v", result)
+// The pair-by-pair comparison of clashing cycles stops at orderedFactor times
+// the pairs of the first walk, so each candidate costs time linear in its
+// size, and a later candidate has the same bound as an earlier one.
+func TestOrderedComparisonIsBoundedByTheFirstWalk(t *testing.T) {
+	for _, n := range []int{30, 300, 3000} {
+		var lhs = reflect.ValueOf([]interface{}{orderedCycle(n, func(i int) bool { return i == 0 })})
+		var rhs = reflect.ValueOf([]interface{}{orderedCycle(n+1, func(i int) bool { return i != 1 })})
+		var tr tracker
+		if !tr.run(lhs, rhs, false) || !tr.asymmetric {
+			t.Fatalf("n=%d: the first walk did not defer to the ordered one", n)
 		}
-		if s.orderedSpent > orderedSteps {
-			t.Fatalf("after %d candidates, %d ordered pairs, more than %d", i+1, s.orderedSpent, orderedSteps)
+		if tr.orientedEquals(lhs, rhs) {
+			t.Fatalf("n=%d: clashing cycles compared equal", n)
 		}
-	}
-	if s.orderedSpent != orderedSteps {
-		t.Errorf("50 clashing candidates spent %d ordered pairs, want the whole budget of %d", s.orderedSpent, orderedSteps)
+		if tr.orderedSteps > orderedFactor*tr.steps+1 {
+			t.Errorf("n=%d: ordered walk took %d pairs, first walk %d", n, tr.orderedSteps, tr.steps)
+		}
 	}
 }

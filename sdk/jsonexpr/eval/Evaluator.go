@@ -281,7 +281,7 @@ const (
 	sessionBudget = 1 << 21
 	directDepth   = 1 << 12
 	strictSteps   = 1 << 6
-	orderedSteps  = 1 << 14
+	orderedFactor = 4
 )
 
 // session is the state of one Compare, or of the comparisons the in operator
@@ -294,9 +294,6 @@ type session struct {
 	// operator's needle against each element of a list, find a difference
 	// they already found at once.
 	unequal map[[2]identity]bool
-	// orderedSpent is how many pairs orientedEquals compared again, pair by
-	// pair, for cyclic values in this session, up to orderedSteps.
-	orderedSpent int
 }
 
 func init() {
@@ -365,7 +362,7 @@ func trackedEquals(lhs reflect.Value, rhs reflect.Value, strict bool, s *session
 	var t = tracker{resolved: s.resolved, unequal: s.unequal}
 	var equal = t.run(lhs, rhs, strict)
 	if equal && t.asymmetric {
-		equal = t.orientedEquals(lhs, rhs, s)
+		equal = t.orientedEquals(lhs, rhs)
 	}
 	s.resolved, s.unequal = t.resolved, t.unequal
 	return equal
@@ -383,11 +380,12 @@ func trackedEquals(lhs reflect.Value, rhs reflect.Value, strict bool, s *session
 // reached from the right one. That check is linear. When it fails, the
 // values are compared again pair by pair, in order: an acyclic value costs
 // no more than v1.4.0's own walk. A cyclic one may pair every map of one
-// cycle with every map of the other, so its pairs count against the
-// session's orderedSteps, and one that runs out is unequal, as v1.4.0 never
-// found a cyclic value equal (it either found a difference or overflowed
-// the stack).
-func (t *tracker) orientedEquals(lhs reflect.Value, rhs reflect.Value, s *session) bool {
+// cycle with every map of the other, so that walk may take orderedFactor
+// times the pairs the first one took, and one that needs more is unequal,
+// as v1.4.0 never found a cyclic value equal (it either found a difference
+// or overflowed the stack). Each comparison has its own bound, so earlier
+// candidates of an in operator do not use up a later one's.
+func (t *tracker) orientedEquals(lhs reflect.Value, rhs reflect.Value) bool {
 	var lreach, lcyclic = t.reach(t.roots[0])
 	var rreach, rcyclic = t.reach(t.roots[1])
 	type keyTypes struct{ lhs, rhs []reflect.Type }
@@ -423,18 +421,11 @@ func (t *tracker) orientedEquals(lhs reflect.Value, rhs reflect.Value, s *sessio
 		return true
 	}
 	var exact = tracker{resolved: t.resolved, unequal: t.unequal, ordered: true}
-	var cyclic = lcyclic || rcyclic
-	if cyclic {
-		if s.orderedSpent >= orderedSteps {
-			return false
-		}
-		exact.limit = orderedSteps - s.orderedSpent
+	if lcyclic || rcyclic {
+		exact.limit = orderedFactor*t.steps + 1
 	}
 	var equal = exact.run(lhs, rhs, false)
-	if cyclic {
-		s.orderedSpent = orderedSteps - exact.limit
-	}
-	t.resolved, t.unequal = exact.resolved, exact.unequal
+	t.resolved, t.unequal, t.orderedSteps = exact.resolved, exact.unequal, exact.steps
 	return equal
 }
 
@@ -975,14 +966,18 @@ type tracker struct {
 	records []record
 	failAt  int
 	// limit, when not zero, is how many more pairs run may compare before
-	// it stops, unfinished, and returns false.
-	limit int
+	// it stops, unfinished, and returns false; steps is how many it compared,
+	// and orderedSteps how many orientedEquals compared again.
+	limit        int
+	steps        int
+	orderedSteps int
 }
 
 func (t *tracker) run(lhs reflect.Value, rhs reflect.Value, strict bool) bool {
 	t.roots = [2]int{-1, -1}
 	t.stack = append(t.stack, tracked{lhs: lhs, rhs: rhs, lhsParent: -1, rhsParent: -1, strict: strict, up: -1})
 	for len(t.stack) > 0 {
+		t.steps++
 		if t.limit > 0 {
 			if t.limit--; t.limit == 0 {
 				// Unfinished, the pairs entered are not known to differ, so

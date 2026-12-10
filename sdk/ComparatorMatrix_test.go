@@ -1,7 +1,6 @@
 package sdk
 
 import (
-	"fmt"
 	"testing"
 	"time"
 )
@@ -67,10 +66,6 @@ func TestComparatorRegressionMatrix(t *testing.T) {
 	var cyclicSlice, cyclicMap, cyclicStruct = matrixCycles()
 	var left, right = matrixPairs(22), matrixPairs(22)
 	var candidate, needle = mixedKeyPair()
-	var stringers = struct {
-		A interface{}
-		B fmt.Stringer
-	}{matrixStringer("beta"), matrixStringer("beta")}
 	type side struct{ a, b interface{} }
 	var cases = []struct {
 		name string
@@ -98,8 +93,11 @@ func TestComparatorRegressionMatrix(t *testing.T) {
 		{"pointer chain past 64 levels and nil", "in", side{[]interface{}{chain(70, "x")}, []interface{}{nil}}, false, false},
 		{"pointer chains past 64 levels to different leaves", "in", side{[]interface{}{chain(70, "x")}, []interface{}{chain(70, "y")}}, false, false},
 		{"pointer chains past 64 levels to one leaf", "in", side{[]interface{}{chain(70, "x")}, []interface{}{chain(70, "x")}}, true, true},
-		{"interface fields holding one value", "eq", side{stringers.A, stringers.B}, true, true},
-		{"interface fields holding one value, in", "in", side{stringers.A, stringers.B}, true, true},
+		// SetAttribute boxes every value in interface{}, so a declared
+		// interface type cannot reach a read; TestCompareInterfaceOperandsByConcreteValue
+		// covers it through Evaluator.Compare.
+		{"named string values with methods", "eq", side{matrixStringer("beta"), matrixStringer("beta")}, true, true},
+		{"named string values with methods, in", "in", side{matrixStringer("beta"), matrixStringer("beta")}, true, true},
 	}
 	for _, c := range cases {
 		for _, reversed := range []bool{false, true} {
