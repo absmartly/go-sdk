@@ -47,12 +47,14 @@ func ringList(n int) interface{} {
 
 // An unrelated cycle does not stop compatible map pairs from matching.
 func TestMembershipMixedKeyMapsWithACycle(t *testing.T) {
-	var candidate, needle = mixedKeyCandidate(false)
-	var rings = [2][]interface{}{append(candidate, ringList(3)), append(needle, ringList(4))}
-	for _, op := range []string{"in", "contains"} {
-		var vars = map[string]interface{}{"h": []interface{}{rings[0]}, "n": rings[1]}
-		if !jsonexpr.EvaluateBooleanExpr(membershipExpr(op), vars) {
-			t.Errorf("%s: compatible map pairs beside rings of 3 and 4 lists did not match", op)
+	for _, lengths := range [][2]int{{3, 4}, {11, 12}, {30, 31}, {60, 61}} {
+		var candidate, needle = mixedKeyCandidate(false)
+		var rings = [2][]interface{}{append(candidate, ringList(lengths[0])), append(needle, ringList(lengths[1]))}
+		for _, op := range []string{"in", "contains"} {
+			var vars = map[string]interface{}{"h": []interface{}{rings[0]}, "n": rings[1]}
+			if !jsonexpr.EvaluateBooleanExpr(membershipExpr(op), vars) {
+				t.Errorf("%s: compatible map pairs beside rings of %d and %d lists did not match", op, lengths[0], lengths[1])
+			}
 		}
 	}
 	for _, cyclic := range []bool{false, true} {
@@ -142,7 +144,7 @@ func TestCompareInterfaceOperandsByConcreteValue(t *testing.T) {
 }
 
 // A list of many candidates whose cycles clash with the needle's key types
-// returns; eval's TestOrderedComparisonsShareOneBudget pins the bound.
+// returns; eval's TestOrderedComparisonIsBoundedByTheFirstWalk pins the bound.
 func TestMembershipManyClashingCyclesIsBounded(t *testing.T) {
 	var needle = keyCycle(301, func(i int) bool { return i != 1 })
 	var haystack = make([]interface{}, 50)
@@ -185,4 +187,36 @@ func TestMembershipValidCycleAfterManyClashingCycles(t *testing.T) {
 			assert(false, jsonexpr.EvaluateBooleanExpr(membershipExpr(op), vars), t)
 		})
 	}
+}
+
+// A candidate whose ordered comparison stops at its bound records nothing as
+// unequal, so a later candidate sharing its parts still matches.
+func TestMembershipUnfinishedComparisonRemembersNothing(t *testing.T) {
+	var ring = ringList(400)
+	var tag = map[string]interface{}{"tag": "beta"}
+	var anyTag = map[interface{}]interface{}{"tag": "beta"}
+	var needle = []interface{}{anyTag, anyTag, tag, ringList(401)}
+	var unfinished = []interface{}{map[interface{}]interface{}{"tag": "beta"}, tag, tag, ring}
+	var valid = []interface{}{map[interface{}]interface{}{"tag": "beta"}, anyTag, tag, ring}
+	for _, op := range []string{"in", "contains"} {
+		withinBound(t, op, 10*time.Second, func() {
+			var vars = map[string]interface{}{"h": []interface{}{unfinished, valid}, "n": needle}
+			if !jsonexpr.EvaluateBooleanExpr(membershipExpr(op), vars) {
+				t.Errorf("%s: a candidate after an unfinished comparison did not match", op)
+			}
+		})
+	}
+}
+
+// More clashing cyclic candidates than the session's ceiling allows stop at it
+// on ordered pairs: the membership returns in bounded time, with no match.
+func TestMembershipPathologicalClashingCyclesStopAtTheCeiling(t *testing.T) {
+	var needle = keyCycle(301, func(i int) bool { return i != 1 })
+	var haystack = make([]interface{}, 400)
+	for i := range haystack {
+		haystack[i] = keyCycle(300, func(i int) bool { return i == 0 })
+	}
+	withinBound(t, "in", 10*time.Second, func() {
+		assert(false, jsonexpr.EvaluateBooleanExpr(membershipExpr("in"), map[string]interface{}{"h": haystack, "n": needle}), t)
+	})
 }

@@ -278,10 +278,12 @@ func toFloat(v reflect.Value) (float64, bool) {
 // one session take more than sessionBudget steps, which bounds the work a
 // value with many shared parts can cost before the tracked path takes over.
 const (
-	sessionBudget = 1 << 21
-	directDepth   = 1 << 12
-	strictSteps   = 1 << 6
-	orderedFactor = 4
+	sessionBudget  = 1 << 21
+	directDepth    = 1 << 12
+	strictSteps    = 1 << 6
+	orderedFactor  = 4
+	orderedFloor   = 1 << 12
+	orderedCeiling = 1 << 19
 )
 
 // session is the state of one Compare, or of the comparisons the in operator
@@ -294,6 +296,9 @@ type session struct {
 	// operator's needle against each element of a list, find a difference
 	// they already found at once.
 	unequal map[[2]identity]bool
+	// orderedSpent is how many pairs orientedEquals compared again for
+	// cyclic values in this session, up to orderedCeiling.
+	orderedSpent int
 }
 
 func init() {
@@ -362,7 +367,7 @@ func trackedEquals(lhs reflect.Value, rhs reflect.Value, strict bool, s *session
 	var t = tracker{resolved: s.resolved, unequal: s.unequal}
 	var equal = t.run(lhs, rhs, strict)
 	if equal && t.asymmetric {
-		equal = t.orientedEquals(lhs, rhs)
+		equal = t.orientedEquals(lhs, rhs, s)
 	}
 	s.resolved, s.unequal = t.resolved, t.unequal
 	return equal
@@ -379,13 +384,18 @@ func trackedEquals(lhs reflect.Value, rhs reflect.Value, strict bool, s *session
 // reached from the left value is assignable to each key type of a map
 // reached from the right one. That check is linear. When it fails, the
 // values are compared again pair by pair, in order: an acyclic value costs
-// no more than v1.4.0's own walk. A cyclic one may pair every map of one
-// cycle with every map of the other, so that walk may take orderedFactor
-// times the pairs the first one took, and one that needs more is unequal,
-// as v1.4.0 never found a cyclic value equal (it either found a difference
-// or overflowed the stack). Each comparison has its own bound, so earlier
-// candidates of an in operator do not use up a later one's.
-func (t *tracker) orientedEquals(lhs reflect.Value, rhs reflect.Value) bool {
+// no more than v1.4.0's own walk. When either value holds a cycle anywhere,
+// that walk does not join pairs, so two cycles of coprime lengths p and q
+// take about p*q pairs. It stops after orderedFactor times the pairs of the
+// first walk, plus orderedFloor, and the values are then unequal: a cycle of
+// more than about 60 values against one of a different length can compare
+// unequal. v1.4.0 never found a cyclic value equal (it either found a
+// difference or overflowed the stack). Each comparison has its own bound,
+// so earlier candidates of an in operator do not use up a later one's
+// below orderedCeiling, a ceiling on these pairs across the whole session:
+// about 80 clashing candidates holding cycles of 300 maps reach it, and
+// later candidates that need the ordered walk are then unequal.
+func (t *tracker) orientedEquals(lhs reflect.Value, rhs reflect.Value, s *session) bool {
 	var lreach, lcyclic = t.reach(t.roots[0])
 	var rreach, rcyclic = t.reach(t.roots[1])
 	type keyTypes struct{ lhs, rhs []reflect.Type }
@@ -421,10 +431,21 @@ func (t *tracker) orientedEquals(lhs reflect.Value, rhs reflect.Value) bool {
 		return true
 	}
 	var exact = tracker{resolved: t.resolved, unequal: t.unequal, ordered: true}
-	if lcyclic || rcyclic {
-		exact.limit = orderedFactor*t.steps + 1
+	var cyclic = lcyclic || rcyclic
+	if cyclic {
+		var left = orderedCeiling - s.orderedSpent
+		if left <= 0 {
+			return false
+		}
+		exact.limit = orderedFactor*t.steps + orderedFloor
+		if exact.limit > left {
+			exact.limit = left
+		}
 	}
 	var equal = exact.run(lhs, rhs, false)
+	if cyclic {
+		s.orderedSpent += exact.steps
+	}
 	t.resolved, t.unequal, t.orderedSteps = exact.resolved, exact.unequal, exact.steps
 	return equal
 }
@@ -967,7 +988,7 @@ type tracker struct {
 	failAt  int
 	// limit, when not zero, is how many more pairs run may compare before
 	// it stops, unfinished, and returns false; steps is how many it compared,
-	// and orderedSteps how many orientedEquals compared again.
+	// and orderedSteps how many orientedEquals compared again (read by tests).
 	limit        int
 	steps        int
 	orderedSteps int
