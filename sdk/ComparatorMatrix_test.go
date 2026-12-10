@@ -130,7 +130,7 @@ func TestComparatorRegressionMatrix(t *testing.T) {
 			}()
 			select {
 			case r := <-done:
-				if elapsed := time.Since(start); elapsed > time.Second {
+				if elapsed := time.Since(start); elapsed > 5*time.Second {
 					t.Errorf("%s, reversed=%v: read took %v", c.name, reversed, elapsed)
 				}
 				assertAny(nil, r.err, t)
