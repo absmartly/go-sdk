@@ -88,7 +88,9 @@ func (e Evaluator) compare(lhs reflect.Value, rhs reflect.Value, s *session) int
 	}
 
 	if lhs.IsValid() && rhs.IsValid() && lhs.Kind() == rhs.Kind() {
-		if s.strictEquals(lhs, rhs) {
+		// v1.4.0 compared lhs.Interface() and rhs.Interface(): the values two
+		// interface operands hold, whatever interface types they are declared as.
+		if s.strictEquals(held(lhs), held(rhs)) {
 			return 0
 		}
 	}
@@ -244,6 +246,15 @@ func numberValue(x reflect.Value) reflect.Value {
 	return x
 }
 
+// held is the value the interface v holds, the zero Value for a nil one, and
+// any other v unchanged.
+func held(v reflect.Value) reflect.Value {
+	if v.Kind() == reflect.Interface {
+		return v.Elem()
+	}
+	return v
+}
+
 func collectionKind(v reflect.Value) bool {
 	return v.Kind() == reflect.Slice || v.Kind() == reflect.Array || v.Kind() == reflect.Map
 }
@@ -271,6 +282,7 @@ const (
 	sessionBudget = 1 << 21
 	directDepth   = 1 << 12
 	strictSteps   = 1 << 6
+	orderedSteps  = 1 << 16
 )
 
 // session is the state of one Compare, or of the comparisons the in operator
@@ -283,6 +295,9 @@ type session struct {
 	// operator's needle against each element of a list, find a difference
 	// they already found at once.
 	unequal map[[2]identity]bool
+	// orderedSpent is how many pairs orientedEquals compared again, pair by
+	// pair, for cyclic values in this session, up to orderedSteps.
+	orderedSpent int
 }
 
 func init() {
@@ -325,7 +340,7 @@ func (s *session) deepEquals(lhs reflect.Value, rhs reflect.Value) bool {
 	}
 	s.budget = -1
 	var equal bool
-	equal, s.resolved, s.unequal = trackedEquals(lhs, rhs, false, s.resolved, s.unequal)
+	equal = trackedEquals(lhs, rhs, false, s)
 	return equal
 }
 
@@ -344,22 +359,21 @@ func (s *session) strictEquals(lhs reflect.Value, rhs reflect.Value) bool {
 	}
 	s.budget = -1
 	var equal bool
-	equal, s.resolved, s.unequal = trackedEquals(lhs, rhs, true, s.resolved, s.unequal)
+	equal = trackedEquals(lhs, rhs, true, s)
 	return equal
 }
 
 // trackedEquals is deepEquals, or strictEquals when strict, on the tracked
-// path. resolved and unequal are the session's pointer resolutions and
-// failed pairs, shared with its other comparisons, and returned with the
-// ones this comparison adds.
-func trackedEquals(lhs reflect.Value, rhs reflect.Value, strict bool, resolved map[resolveKey]resolution,
-	unequal map[[2]identity]bool) (bool, map[resolveKey]resolution, map[[2]identity]bool) {
-	var t = tracker{resolved: resolved, unequal: unequal}
+// path, sharing the session's pointer resolutions and failed pairs with its
+// other comparisons.
+func trackedEquals(lhs reflect.Value, rhs reflect.Value, strict bool, s *session) bool {
+	var t = tracker{resolved: s.resolved, unequal: s.unequal}
 	var equal = t.run(lhs, rhs, strict)
 	if equal && t.asymmetric {
-		equal = t.orientedEquals(lhs, rhs)
+		equal = t.orientedEquals(lhs, rhs, s)
 	}
-	return equal, t.resolved, t.unequal
+	s.resolved, s.unequal = t.resolved, t.unequal
+	return equal
 }
 
 // orientedEquals settles a comparison that met maps whose key types differ.
@@ -371,11 +385,14 @@ func trackedEquals(lhs reflect.Value, rhs reflect.Value, strict bool, resolved m
 // Every pair the comparison reaches lies within a group of values it found
 // equal, so the comparison holds when, in every group, each key type of a map
 // reached from the left value is assignable to each key type of a map
-// reached from the right one. That check is linear. When it fails, an acyclic
-// value is compared again pair by pair, which costs no more than v1.4.0's
-// own walk; a cyclic one is unequal, as v1.4.0 never found a cyclic value
-// equal (it either found a difference or overflowed the stack).
-func (t *tracker) orientedEquals(lhs reflect.Value, rhs reflect.Value) bool {
+// reached from the right one. That check is linear. When it fails, the
+// values are compared again pair by pair, in order: an acyclic value costs
+// no more than v1.4.0's own walk. A cyclic one may pair every map of one
+// cycle with every map of the other, so its pairs count against the
+// session's orderedSteps, and one that runs out is unequal, as v1.4.0 never
+// found a cyclic value equal (it either found a difference or overflowed
+// the stack).
+func (t *tracker) orientedEquals(lhs reflect.Value, rhs reflect.Value, s *session) bool {
 	var lreach, lcyclic = t.reach(t.roots[0])
 	var rreach, rcyclic = t.reach(t.roots[1])
 	type keyTypes struct{ lhs, rhs []reflect.Type }
@@ -410,13 +427,20 @@ func (t *tracker) orientedEquals(lhs reflect.Value, rhs reflect.Value) bool {
 	if assignable {
 		return true
 	}
-	if lcyclic || rcyclic {
-		return false
-	}
 	var exact = tracker{resolved: t.resolved, unequal: t.unequal, ordered: true}
+	var cyclic = lcyclic || rcyclic
+	if cyclic {
+		if s.orderedSpent >= orderedSteps {
+			return false
+		}
+		exact.limit = orderedSteps - s.orderedSpent
+	}
 	var equal = exact.run(lhs, rhs, false)
+	if cyclic {
+		s.orderedSpent = orderedSteps - exact.limit
+	}
 	t.resolved, t.unequal = exact.resolved, exact.unequal
-	return equal
+	return equal && !exact.exhausted
 }
 
 func appendType(types []reflect.Type, typ reflect.Type) []reflect.Type {
@@ -955,12 +979,22 @@ type tracker struct {
 	unequal map[[2]identity]bool
 	records []record
 	failAt  int
+	// limit, when not zero, is how many more pairs run may compare before
+	// it stops, unfinished, and sets exhausted.
+	limit     int
+	exhausted bool
 }
 
 func (t *tracker) run(lhs reflect.Value, rhs reflect.Value, strict bool) bool {
 	t.roots = [2]int{-1, -1}
 	t.stack = append(t.stack, tracked{lhs: lhs, rhs: rhs, lhsParent: -1, rhsParent: -1, strict: strict, up: -1})
 	for len(t.stack) > 0 {
+		if t.limit > 0 {
+			if t.limit--; t.limit == 0 {
+				t.exhausted = true
+				return false
+			}
+		}
 		var top = t.stack[len(t.stack)-1]
 		t.stack = t.stack[:len(t.stack)-1]
 		t.failAt = top.up
@@ -1103,13 +1137,8 @@ func (t *tracker) strictStep(p tracked) bool {
 		}
 		break
 	}
-	if kind := lhs.Kind(); (kind == reflect.Struct || kind == reflect.Array) && !lhs.CanAddr() && lhs.CanInterface() && rhs.CanInterface() {
-		// An addressable copy lets boxWord identify the interfaces it holds,
-		// also in unexported fields.
-		var lcopy, rcopy = reflect.New(lhs.Type()).Elem(), reflect.New(rhs.Type()).Elem()
-		lcopy.Set(lhs)
-		rcopy.Set(rhs)
-		lhs, rhs = lcopy, rcopy
+	if kind := lhs.Kind(); kind == reflect.Struct || kind == reflect.Array {
+		lhs, rhs = addressable(lhs), addressable(rhs)
 	}
 	switch lhs.Kind() {
 	case reflect.Slice, reflect.Array:
@@ -1137,6 +1166,19 @@ func (t *tracker) strictStep(p tracked) bool {
 		return true
 	}
 	return strictLeaf(lhs, rhs)
+}
+
+// addressable is v, or an addressable copy of it when v has no address and
+// can be read, so boxWord identifies the interfaces it holds, also in
+// unexported fields. Each operand is copied on its own: one with an address
+// does not leave the other's interfaces without an identity.
+func addressable(v reflect.Value) reflect.Value {
+	if v.CanAddr() || !v.CanInterface() {
+		return v
+	}
+	var c = reflect.New(v.Type()).Elem()
+	c.Set(v)
+	return c
 }
 
 // strictEnter joins a pair of pointers, slices or maps by identity. fresh is
