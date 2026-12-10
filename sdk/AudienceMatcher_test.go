@@ -603,8 +603,7 @@ func nestedList(n int, value interface{}) interface{} {
 	return value
 }
 
-// sharedList is n levels of a two-element list whose elements are the same
-// list one level down, so it has 2^n paths but no cycle.
+// sharedList has 2^n paths through n shared levels, and no cycle.
 func sharedList(n int) interface{} {
 	var value interface{} = "leaf"
 	for i := 0; i < n; i++ {
@@ -613,8 +612,6 @@ func sharedList(n int) interface{} {
 	return value
 }
 
-// wideList is n levels of a list of width copies of the same list one level
-// down.
 func wideList(width int, n int) interface{} {
 	var value interface{} = "leaf"
 	for i := 0; i < n; i++ {
@@ -636,16 +633,13 @@ func selfList(width int) interface{} {
 	return list
 }
 
-// selfArray is a pointer to a two-element array whose elements are the
-// pointer itself.
 func selfArray() interface{} {
 	var array = &[2]interface{}{}
 	array[0], array[1] = array, array
 	return array
 }
 
-// sharedArray is n levels of a pointer to a 16-element array of the same
-// pointer one level down.
+// sharedArray shares a pointer, not a value, at each level.
 func sharedArray(n int) interface{} {
 	var value interface{} = "leaf"
 	for i := 0; i < n; i++ {
@@ -658,8 +652,7 @@ func sharedArray(n int) interface{} {
 	return value
 }
 
-// sharedValueArray is n levels of a 16-element array, held by value, of the
-// same array one level down.
+// sharedValueArray shares an array held by value at each level.
 func sharedValueArray(n int) interface{} {
 	var value interface{} = "leaf"
 	for i := 0; i < n; i++ {
@@ -687,8 +680,8 @@ func sameAddressPair(left bool) interface{} {
 	return append(list, outer, &outer[0])
 }
 
-// pairArray is n levels of a two-element array, held by value, of the same
-// value one level down, two words wide.
+// pairArray's arrays are two words wide, just past the size stored in an
+// interface's word.
 func pairArray(n int) interface{} {
 	var value interface{} = "leaf"
 	for i := 0; i < n; i++ {
@@ -716,8 +709,7 @@ type stringerArray [16]fmt.Stringer
 
 func (stringerArray) String() string { return "array" }
 
-// sharedStringerArray is sharedValueArray boxed in fmt.Stringer instead of
-// interface{}.
+// sharedStringerArray is boxed in fmt.Stringer, an interface with methods.
 func sharedStringerArray(n int) interface{} {
 	var value fmt.Stringer = stringerArray{}
 	for i := 0; i < n; i++ {

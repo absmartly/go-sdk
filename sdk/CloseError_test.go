@@ -568,8 +568,6 @@ func TestCloseSealsWhenItsOwnPublishResendsAFailedBatch(t *testing.T) {
 	_, err := ctx.PublishAsync()
 	assertAny(nil, err, t)
 
-	// Hold the close at flush's ClearTimeout, after it has started but
-	// before it takes the queue.
 	ctx.TimeoutLock_.Lock()
 	var closing = make(chan error, 1)
 	go func() { closing <- ctx.CloseWithError() }()

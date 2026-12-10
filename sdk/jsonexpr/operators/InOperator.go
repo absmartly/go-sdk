@@ -22,8 +22,6 @@ func (v InOperator) Binary(evaluator eval.Evaluator, haystack interface{}, needl
 	}
 	var tp = reflect.ValueOf(haystack)
 	if tp.Kind() == reflect.Array || tp.Kind() == reflect.Slice {
-		// An element matches when evaluator.Compare gives 0 for it; one
-		// session compares them all.
 		return membership.Contains(tp, reflect.ValueOf(needle))
 	} else if tp.Kind() == reflect.String {
 		var needleString, error = evaluator.StringConvert(reflect.ValueOf(needle))

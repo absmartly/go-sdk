@@ -196,7 +196,6 @@ func (e Evaluator) ExtractVar(path string) interface{} {
 				}
 			}
 		} else if m, ok := target.(map[string]interface{}); ok {
-			// The map decoded JSON gives, read without reflection.
 			value = m[frags[i]]
 		} else if tp.Kind() == reflect.Map {
 			// A path segment is a string: MapIndex panics on a map whose keys
@@ -339,9 +338,7 @@ func (s *session) deepEquals(lhs reflect.Value, rhs reflect.Value) bool {
 		}
 	}
 	s.budget = -1
-	var equal bool
-	equal = trackedEquals(lhs, rhs, false, s)
-	return equal
+	return trackedEquals(lhs, rhs, false, s)
 }
 
 // strictEquals is reflect.DeepEqual(lhs.Interface(), rhs.Interface()) for
@@ -358,9 +355,7 @@ func (s *session) strictEquals(lhs reflect.Value, rhs reflect.Value) bool {
 		}
 	}
 	s.budget = -1
-	var equal bool
-	equal = trackedEquals(lhs, rhs, true, s)
-	return equal
+	return trackedEquals(lhs, rhs, true, s)
 }
 
 // trackedEquals is deepEquals, or strictEquals when strict, on the tracked
@@ -440,7 +435,7 @@ func (t *tracker) orientedEquals(lhs reflect.Value, rhs reflect.Value, s *sessio
 		s.orderedSpent = orderedSteps - exact.limit
 	}
 	t.resolved, t.unequal = exact.resolved, exact.unequal
-	return equal && !exact.exhausted
+	return equal
 }
 
 func appendType(types []reflect.Type, typ reflect.Type) []reflect.Type {
@@ -805,10 +800,10 @@ func directUnwrap(v reflect.Value, budget *int) reflect.Value {
 type pair int
 
 const (
-	pairDecided pair = iota // equal or not, without looking inside
-	pairList                // two lists of the same length
-	pairMap                 // two maps of the same length
-	pairStrict              // two values compared as reflect.DeepEqual does
+	pairDecided pair = iota
+	pairList
+	pairMap
+	pairStrict
 )
 
 // scalarEquals is directEquals for the tracked path: it compares two
@@ -980,9 +975,8 @@ type tracker struct {
 	records []record
 	failAt  int
 	// limit, when not zero, is how many more pairs run may compare before
-	// it stops, unfinished, and sets exhausted.
-	limit     int
-	exhausted bool
+	// it stops, unfinished, and returns false.
+	limit int
 }
 
 func (t *tracker) run(lhs reflect.Value, rhs reflect.Value, strict bool) bool {
@@ -991,7 +985,8 @@ func (t *tracker) run(lhs reflect.Value, rhs reflect.Value, strict bool) bool {
 	for len(t.stack) > 0 {
 		if t.limit > 0 {
 			if t.limit--; t.limit == 0 {
-				t.exhausted = true
+				// Unfinished, the pairs entered are not known to differ, so
+				// none is remembered as unequal.
 				return false
 			}
 		}
@@ -1055,7 +1050,6 @@ func inline(lhs reflect.Value, rhs reflect.Value, strict bool) (equal bool, ok b
 	if rhs.Kind() == reflect.Interface && !rhs.IsNil() {
 		rhs = rhs.Elem()
 	}
-	// A nil interface holds nothing; any other composite needs a step.
 	if lhs.Kind() == reflect.Interface {
 		lhs = reflect.Value{}
 	} else if composite(lhs.Kind()) {
@@ -1449,7 +1443,6 @@ func (t *tracker) find(id int) int {
 }
 
 // joined reports whether l and r were already joined, joining them if not.
-// A value is compared with itself once.
 func (t *tracker) joined(l int, r int) bool {
 	if t.ordered {
 		var key = [2]int{l, r}

@@ -118,3 +118,18 @@ func TestCompareInterfaceOperandsByConcreteValue(t *testing.T) {
 	type stringerHolder struct{ X fmt.Stringer }
 	assert(nil, evaluator.Compare(reflect.ValueOf(holder{stringerName("beta")}), reflect.ValueOf(stringerHolder{stringerName("beta")})), t)
 }
+
+// A list of many candidates whose cycles clash with the needle's key types
+// returns; eval's TestOrderedComparisonsShareOneBudget pins the bound.
+func TestMembershipManyClashingCyclesIsBounded(t *testing.T) {
+	var needle = keyCycle(301, func(i int) bool { return i != 1 })
+	var haystack = make([]interface{}, 200)
+	for i := range haystack {
+		haystack[i] = keyCycle(300, func(i int) bool { return i == 0 })
+	}
+	for _, op := range []string{"in", "contains"} {
+		withinBound(t, op, 10*time.Second, func() {
+			assert(false, jsonexpr.EvaluateBooleanExpr(membershipExpr(op), map[string]interface{}{"h": haystack, "n": needle}), t)
+		})
+	}
+}
