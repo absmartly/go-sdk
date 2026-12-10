@@ -301,10 +301,10 @@ func keyCycle(n int, anyAt func(int) bool) interface{} {
 
 // Cycles that mix key types so an interface{}-keyed map on the left meets a
 // string-keyed one on the right are unequal, as v1.4.0 found when it
-// returned. The exact pair walk that settles them is quadratic in the period.
+// returned, within the bounded pair walk that settles them.
 func TestCompareCyclesWithClashingKeyTypes(t *testing.T) {
 	var evaluator = eval.Evaluator{}
-	for _, n := range []int{30, 1000} {
+	for _, n := range []int{30, 2000} {
 		var lhs = keyCycle(n, func(i int) bool { return i == 0 })
 		var rhs = keyCycle(n+1, func(i int) bool { return i != 1 })
 		withinBound(t, "clashing cycles", time.Second, func() {
