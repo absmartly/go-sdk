@@ -1003,8 +1003,13 @@ type tracker struct {
 	limit        int
 	steps        int
 	orderedSteps int
-	// inPlace counts the pairs tried in place (read by tests).
-	inPlace int
+	// inPlace counts the pairs tried in place, and measured the chains
+	// measured (both read by tests); skips holds inPlaceSkip of the chains
+	// measured, by the address of their first level, so many references to
+	// one chain measure it once.
+	inPlace  int
+	skips    map[uintptr]int
+	measured int
 }
 
 func (t *tracker) run(lhs reflect.Value, rhs reflect.Value, strict bool) bool {
@@ -1370,7 +1375,7 @@ func (t *tracker) step(p tracked) bool {
 				}
 				continue
 			}
-			deep = inPlaceSkip(lv.Interface())
+			deep = t.skip(lv.Interface())
 		}
 		var next = tracked{lhs: lv, rhs: rv, lhsParent: lid, rhsParent: rid, inMap: true, up: at, deep: deep}
 		if k := iter.Key(); k.CanInterface() {
@@ -1398,14 +1403,14 @@ func (t *tracker) pushElements(lhs []interface{}, rhs []interface{}, lid int, ri
 		}
 		if deep < 0 {
 			t.inPlace++
-			var equal, ok, skip = leafCompare(le, re)
+			var equal, ok = leafEquals(le, re)
 			if ok {
 				if !equal {
 					return false
 				}
 				continue
 			}
-			elementDeep = skip
+			elementDeep = t.skip(le)
 		}
 		t.stack = append(t.stack, tracked{lhs: reflect.ValueOf(lhs).Index(i), rhs: reflect.ValueOf(rhs).Index(i),
 			lhsParent: lid, rhsParent: rid, index: i, up: at, deep: elementDeep})
@@ -1431,64 +1436,89 @@ func leaf(v interface{}) bool {
 // them costs no memory per element. ok is false when the elements need a
 // step.
 func leafEquals(lhs interface{}, rhs interface{}) (equal bool, ok bool) {
-	equal, ok, _ = leafCompare(lhs, rhs)
-	return equal, ok
-}
-
-// leafCompare is leafEquals, also returning, for a pair that takes a step,
-// how many levels below it are not worth trying in place (see inPlaceSkip),
-// or -1.
-func leafCompare(lhs interface{}, rhs interface{}) (equal bool, ok bool, skip int) {
 	var budget = leafListLength
 	if equal = jsonEquals(lhs, rhs, &budget); budget >= 0 {
-		return equal, true, -1
+		return equal, true
 	}
-	if skip = inPlaceSkip(lhs); skip >= 0 {
-		// A long chain takes a step at once, as would the levels below it.
-		return false, false, skip
-	}
-	// Any other small pair, such as a pointer to a short list, is compared
-	// as directEquals does within directInline steps; a cycle or a larger
-	// value takes a step.
+	// Any other small pair, such as a pointer to a short list or an object
+	// holding a typed list, is compared as directEquals does within
+	// directInline steps; a larger one takes a step.
 	budget = directInline
 	equal = directEquals(reflect.ValueOf(lhs), reflect.ValueOf(rhs), &budget, 0)
-	return equal, budget >= 0, -1
+	return equal, budget >= 0
+}
+
+// skip is inPlaceSkip(v), measured once per chain in this comparison.
+func (t *tracker) skip(v interface{}) int {
+	var address uintptr
+	switch l := v.(type) {
+	case []interface{}:
+		if len(l) > 0 {
+			address = reflect.ValueOf(l).Pointer()
+		}
+	case map[string]interface{}:
+		address = reflect.ValueOf(l).Pointer()
+	default:
+		return -1
+	}
+	if skip, ok := t.skips[address]; ok && address != 0 {
+		return skip
+	}
+	t.measured++
+	var skip = inPlaceSkip(v)
+	if address != 0 {
+		if t.skips == nil {
+			t.skips = map[uintptr]int{}
+		}
+		t.skips[address] = skip
+	}
+	return skip
 }
 
 // inPlaceSkip is, for a value too large to compare in place, how many
 // levels below it are not worth trying in place either, or -1 for a value
 // that is not a chain. A chain is a list or object all of whose values but
 // one are leaves, the one being the next level. Its levels are tried in
-// place again from the first whose rest of the chain fits the in-place
-// budget, as jsonEquals counts it. A chain is followed for at most
-// chainCount levels, so a longer one is counted once every chainCount
-// levels or so.
+// place again from the first whose rest of the chain, including the value
+// it ends in, fits the in-place budget as jsonEquals counts it; an end that
+// is not JSON or too large to count fits nothing. A chain is followed for
+// at most chainCount levels, so a longer one is counted once every
+// chainCount levels or so.
 func inPlaceSkip(v interface{}) int {
-	var costs []int
+	// The costs of the last leafListLength levels: each costs at least one,
+	// so the walk back below stops within them.
+	var costs [leafListLength]int
+	var n = 0
 	var ends bool
-	for len(costs) < chainCount {
+	for n < chainCount {
 		var next, leaves, ok = chainNext(v)
 		if !ok {
 			// A last level holding only leaves ends the chain.
-			ends = leaves > 0 && next == nil && isLevel(v)
+			ends = leaves > 0 && isLevel(v)
 			break
 		}
-		costs = append(costs, 1+leaves)
+		costs[n%leafListLength] = 1 + leaves
 		v = next
+		n++
 	}
-	if len(costs) == 0 {
+	if n == 0 {
 		return -1
 	}
 	var rest = leafListLength + 1
-	if ends {
+	switch {
+	case n == chainCount:
+	case ends:
 		rest = 1 + chainLeaves(v)
-	} else if leaf(v) {
-		rest = 1
+	default:
+		var budget = leafListLength
+		if jsonEquals(v, v, &budget); budget >= 0 {
+			rest = leafListLength - budget
+		}
 	}
-	var first = len(costs)
-	for first > 0 && rest+costs[first-1] <= leafListLength {
+	var first = n
+	for first > 0 && rest+costs[(first-1)%leafListLength] <= leafListLength {
 		first--
-		rest += costs[first]
+		rest += costs[first%leafListLength]
 	}
 	return first - 1
 }

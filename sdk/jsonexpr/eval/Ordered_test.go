@@ -129,7 +129,8 @@ func TestInPlaceSkipsOnlyWhatIsTooLong(t *testing.T) {
 		}
 		for _, n := range []int{fits + 1, fits + 2, 100, 1000} {
 			var lhs = testChain(kind, n)
-			var _, ok, skip = leafCompare(lhs, testChain(kind, n))
+			var _, ok = leafEquals(lhs, testChain(kind, n))
+			var skip = inPlaceSkip(lhs)
 			if ok {
 				t.Fatalf("%s %d levels deep were compared in place", kind, n)
 			}
@@ -145,7 +146,7 @@ func TestInPlaceSkipsOnlyWhatIsTooLong(t *testing.T) {
 				t.Errorf("%s %d levels deep: the level after the skip does not fit", kind, n)
 			}
 		}
-		var _, _, skip = leafCompare(testChain(kind, 3*chainCount), testChain(kind, 3*chainCount))
+		var skip = inPlaceSkip(testChain(kind, 3*chainCount))
 		if want := chainCount - 1; skip != want {
 			t.Errorf("%s %d levels deep: skip %d, want %d", kind, 3*chainCount, skip, want)
 		}
@@ -158,11 +159,11 @@ func TestInPlaceSkipsOnlyWhatIsTooLong(t *testing.T) {
 	}
 	// Each level costs 2 of the budget, the end leaf 1: the last 31 levels
 	// fit, so the first 69 do not.
-	if _, _, skip := leafCompare(pairs, pairs); skip != 68 {
+	if skip := inPlaceSkip(pairs); skip != 68 {
 		t.Errorf("a chain of 100 [next, leaf] levels: skip %d, want 68", skip)
 	}
 	var fork = []interface{}{testChain("lists", 100), testChain("lists", 100)}
-	if _, _, skip := leafCompare(fork, fork); skip != -1 {
+	if skip := inPlaceSkip(fork); skip != -1 {
 		t.Errorf("a list of two chains: skip %d, want -1", skip)
 	}
 }
@@ -222,5 +223,80 @@ func TestChainsDifferingInALeafBesideTheChain(t *testing.T) {
 		if tr.run(reflect.ValueOf([]interface{}{lhs, 1.0}), reflect.ValueOf([]interface{}{rhs, 1.0}), false) {
 			t.Errorf("tracked path: chains differing in a leaf at level %d compared equal", at)
 		}
+	}
+}
+
+// Many references to one long chain cost each a bounded walk: inPlaceSkip
+// looks at no more than chainCount levels per try, without allocating per
+// level.
+func TestRepeatedLongChainsAreCheapToMeasure(t *testing.T) {
+	var chain = testChain("lists", chainCount)
+	if allocs := testing.AllocsPerRun(20, func() { inPlaceSkip(chain) }); allocs > 2 {
+		t.Errorf("inPlaceSkip on a chain of %d allocated %v times", chainCount, allocs)
+	}
+}
+
+// inPlaceSkip on the ends and widths a chain can have: a leaf end and an
+// end of only leaves fit with the levels above them, an empty list or a
+// level wider than chainWidth ends the chain, and a small non-chain end is
+// counted as jsonEquals counts it.
+func TestInPlaceSkipChainEnds(t *testing.T) {
+	var wrap = func(n int, v interface{}) interface{} {
+		for i := 0; i < n; i++ {
+			v = []interface{}{v}
+		}
+		return v
+	}
+	var cases = []struct {
+		name string
+		v    interface{}
+		want int
+	}{
+		// 100 levels cost 100, a leaf end 1: the last 63 levels fit.
+		{"leaf end", wrap(100, "x"), 100 - 63 - 1},
+		// An end of three leaves costs 4: the last 60 levels fit.
+		{"end of leaves", wrap(100, []interface{}{"a", "b", "c"}), 100 - 60 - 1},
+		// An empty list ends the chain like a leaf, costing 1.
+		{"empty end", wrap(100, []interface{}{}), 100 - 63 - 1},
+		// A fork of two one-value lists costs 5: the last 59 levels fit.
+		{"fork end", wrap(100, []interface{}{[]interface{}{1.0}, []interface{}{"y"}}), 100 - 59 - 1},
+		// A level of five leaves and a chain is wider than chainWidth: the
+		// chain above it ends there, at a value too large to count.
+		{"wide level", wrap(100, []interface{}{wrap(100, "x"), "a", "b", "c", "d"}), 100 - 1},
+		// The same for an object of five values.
+		{"wide object level", wrap(100, map[string]interface{}{"next": wrap(100, "x"), "a": 1.0, "b": 1.0, "c": 1.0, "d": 1.0}), 100 - 1},
+		// A chain of 1000 one-value levels: only the last 63 fit, however
+		// light the levels above them.
+		{"long light chain", wrap(1000, "x"), 1000 - 63 - 1},
+	}
+	for _, c := range cases {
+		if got := inPlaceSkip(c.v); got != c.want {
+			t.Errorf("%s: skip %d, want %d", c.name, got, c.want)
+		}
+	}
+}
+
+// An object holding a typed list fits the direct comparison in place and is
+// not taken for a chain.
+func TestSmallNonJSONValuesAreComparedInPlace(t *testing.T) {
+	var v = map[string]interface{}{"n": 1.0, "tags": []string{"a", "b"}}
+	if equal, ok := leafEquals(v, map[string]interface{}{"n": 1.0, "tags": []string{"a", "b"}}); !ok || !equal {
+		t.Errorf("equal=%v ok=%v, want compared in place and equal", equal, ok)
+	}
+}
+
+// Many references to one long chain measure it once per comparison.
+func TestSharedChainsAreMeasuredOnce(t *testing.T) {
+	var chain = testChain("lists", chainCount)
+	var lhs, rhs = make([]interface{}, 1000), make([]interface{}, 1000)
+	for i := range lhs {
+		lhs[i], rhs[i] = chain, chain
+	}
+	var tr tracker
+	if !tr.run(reflect.ValueOf(lhs), reflect.ValueOf(rhs), false) {
+		t.Fatal("equal lists compared unequal")
+	}
+	if tr.measured > 4 {
+		t.Errorf("1000 references to one chain measured it %d times", tr.measured)
 	}
 }

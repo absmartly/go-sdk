@@ -519,6 +519,31 @@ func TestCompareSmallValuesBesideADeepOneStayInPlace(t *testing.T) {
 			}
 			return l
 		},
+		"a list of small objects holding a typed list": func(n int) interface{} {
+			var l = make([]interface{}, n)
+			for i := range l {
+				l[i] = map[string]interface{}{"n": float64(i), "tags": []string{"a", "b"}}
+			}
+			return l
+		},
+		"a list of chains 60 deep ending in a fork": func(n int) interface{} {
+			var l = make([]interface{}, n)
+			for i := range l {
+				l[i] = chain(60, []interface{}{[]interface{}{float64(i)}, []interface{}{"y"}})
+			}
+			return l
+		},
+		"a list of chains 55 deep ending in a wide object": func(n int) interface{} {
+			var l = make([]interface{}, n)
+			for i := range l {
+				var wide = make(map[string]interface{}, 10)
+				for k := 0; k < 10; k++ {
+					wide[strconv.Itoa(k)] = float64(i + k)
+				}
+				l[i] = chain(55, wide)
+			}
+			return l
+		},
 		"a list of chains 40 deep ending in two small objects": func(n int) interface{} {
 			var l = make([]interface{}, n)
 			for i := range l {
@@ -544,9 +569,19 @@ func TestCompareSmallValuesBesideADeepOneStayInPlace(t *testing.T) {
 		}
 		return least
 	}
+	// A chain ending in a value too large to compare in place records the
+	// few levels above it that do not fit with it; each costs ~1.5 KB.
+	var limits = map[string]int64{
+		"a list of chains 60 deep ending in a fork":        8 << 10,
+		"a list of chains 55 deep ending in a wide object": 8 << 10,
+	}
 	for name, shape := range shapes {
 		const n = 4096
-		if perElement := int64(measure(shape, n)-measure(shape, n/4)) / (n - n/4); perElement > 2048 {
+		var limit, ok = limits[name]
+		if !ok {
+			limit = 2048
+		}
+		if perElement := int64(measure(shape, n)-measure(shape, n/4)) / (n - n/4); perElement > limit {
 			t.Errorf("%s: %d bytes per element on the tracked path", name, perElement)
 		}
 	}
