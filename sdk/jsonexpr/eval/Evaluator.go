@@ -953,10 +953,10 @@ type tracked struct {
 	// of the pair of lists, maps or pointers it was found in, -1 for none.
 	strict bool
 	up     int
-	// deep is set on a pair the in-place comparison found nested deeper
-	// than jsonDepth. A list or object of one value passes it on, less one,
-	// so a chain is tried in place once every jsonDepth levels; one of
-	// several values does not, as only some of them may be deep.
+	// deep is how many levels below a pair holding a long chain are not
+	// worth trying in place (see inPlaceSkip). Each level passes it on, less
+	// one; inPlaceSkip counts only levels of the chain, so it runs out by the
+	// first level that is not one.
 	deep int
 }
 
@@ -1330,7 +1330,7 @@ func (t *tracker) step(p tracked) bool {
 		if lhs.Kind() == reflect.Slice && rhs.Kind() == reflect.Slice {
 			if l, ok := lhs.Interface().([]interface{}); ok {
 				if r, ok := rhs.Interface().([]interface{}); ok {
-					return t.pushElements(l, r, lid, rid, at, chainDeep(p.deep, len(l)))
+					return t.pushElements(l, r, lid, rid, at, p.deep-1)
 				}
 			}
 		}
@@ -1349,6 +1349,7 @@ func (t *tracker) step(p tracked) bool {
 	if lhs.Type().Key() != rhs.Type().Key() {
 		t.asymmetric = true
 	}
+	var deep = p.deep - 1
 	var iter = lhs.MapRange()
 	for iter.Next() {
 		var rv, ok = mapValue(rhs, iter.Key())
@@ -1359,18 +1360,17 @@ func (t *tracker) step(p tracked) bool {
 		// A small decoded-JSON value of an object is compared in place, as
 		// pushElements does for list elements; any other value takes a step
 		// at once, without the direct retry, so maps of cycles cost no more.
-		var deep = chainDeep(p.deep, lhs.Len())
+		var deep = deep
 		if deep < 0 && lv.Kind() == reflect.Interface && rv.Kind() == reflect.Interface && lv.CanInterface() && rv.CanInterface() {
 			t.inPlace++
 			var budget = leafListLength
-			if equal := jsonEquals(lv.Interface(), rv.Interface(), &budget, 0); budget >= 0 {
+			if equal := jsonEquals(lv.Interface(), rv.Interface(), &budget); budget >= 0 {
 				if !equal {
 					return false
 				}
 				continue
-			} else if budget == jsonTooDeep {
-				deep = jsonDepth
 			}
+			deep = inPlaceSkip(lv.Interface())
 		}
 		var next = tracked{lhs: lv, rhs: rv, lhsParent: lid, rhsParent: rid, inMap: true, up: at, deep: deep}
 		if k := iter.Key(); k.CanInterface() {
@@ -1388,32 +1388,29 @@ func (t *tracker) pushElements(lhs []interface{}, rhs []interface{}, lid int, ri
 	for i := len(lhs) - 1; i >= 0; i-- {
 		var le, re = lhs[i], rhs[i]
 		var elementDeep = deep
+		if deep >= 0 && leaf(le) && leaf(re) {
+			// A leaf beside the value continuing a chain.
+			var budget = 2
+			if !directEquals(reflect.ValueOf(le), reflect.ValueOf(re), &budget, 0) {
+				return false
+			}
+			continue
+		}
 		if deep < 0 {
 			t.inPlace++
-			var equal, ok, tooDeep = leafCompare(le, re)
+			var equal, ok, skip = leafCompare(le, re)
 			if ok {
 				if !equal {
 					return false
 				}
 				continue
 			}
-			if tooDeep {
-				elementDeep = jsonDepth
-			}
+			elementDeep = skip
 		}
 		t.stack = append(t.stack, tracked{lhs: reflect.ValueOf(lhs).Index(i), rhs: reflect.ValueOf(rhs).Index(i),
 			lhsParent: lid, rhsParent: rid, index: i, up: at, deep: elementDeep})
 	}
 	return true
-}
-
-// chainDeep is the deep of the values of a list or object of n values held
-// by a pair whose deep is deep.
-func chainDeep(deep int, n int) int {
-	if n != 1 {
-		return -1
-	}
-	return deep - 1
 }
 
 // leaf reports whether v, an element of an audience list, holds no other
@@ -1438,25 +1435,133 @@ func leafEquals(lhs interface{}, rhs interface{}) (equal bool, ok bool) {
 	return equal, ok
 }
 
-// leafCompare is leafEquals, also reporting when the pair is nested deeper
-// than jsonDepth.
-func leafCompare(lhs interface{}, rhs interface{}) (equal bool, ok bool, tooDeep bool) {
+// leafCompare is leafEquals, also returning, for a pair that takes a step,
+// how many levels below it are not worth trying in place (see inPlaceSkip),
+// or -1.
+func leafCompare(lhs interface{}, rhs interface{}) (equal bool, ok bool, skip int) {
 	var budget = leafListLength
-	if equal = jsonEquals(lhs, rhs, &budget, 0); budget >= 0 {
-		return equal, true, false
+	if equal = jsonEquals(lhs, rhs, &budget); budget >= 0 {
+		return equal, true, -1
 	}
-	if budget == jsonTooDeep {
-		// A deep value, such as a long chain of lists, takes a step at once:
-		// trying it in place at every level would cost each level again.
-		return false, false, true
+	if skip = inPlaceSkip(lhs); skip >= 0 {
+		// A long chain takes a step at once, as would the levels below it.
+		return false, false, skip
 	}
 	// Any other small pair, such as a pointer to a short list, is compared
 	// as directEquals does within directInline steps; a cycle or a larger
 	// value takes a step.
 	budget = directInline
 	equal = directEquals(reflect.ValueOf(lhs), reflect.ValueOf(rhs), &budget, 0)
-	return equal, budget >= 0, false
+	return equal, budget >= 0, -1
 }
+
+// inPlaceSkip is, for a value too large to compare in place, how many
+// levels below it are not worth trying in place either, or -1 for a value
+// that is not a chain. A chain is a list or object all of whose values but
+// one are leaves, the one being the next level. Its levels are tried in
+// place again from the first whose rest of the chain fits the in-place
+// budget, as jsonEquals counts it. A chain is followed for at most
+// chainCount levels, so a longer one is counted once every chainCount
+// levels or so.
+func inPlaceSkip(v interface{}) int {
+	var costs []int
+	var ends bool
+	for len(costs) < chainCount {
+		var next, leaves, ok = chainNext(v)
+		if !ok {
+			// A last level holding only leaves ends the chain.
+			ends = leaves > 0 && next == nil && isLevel(v)
+			break
+		}
+		costs = append(costs, 1+leaves)
+		v = next
+	}
+	if len(costs) == 0 {
+		return -1
+	}
+	var rest = leafListLength + 1
+	if ends {
+		rest = 1 + chainLeaves(v)
+	} else if leaf(v) {
+		rest = 1
+	}
+	var first = len(costs)
+	for first > 0 && rest+costs[first-1] <= leafListLength {
+		first--
+		rest += costs[first]
+	}
+	return first - 1
+}
+
+// chainNext is the one value of v that is not a leaf, and how many leaves v
+// holds besides, when v is a list or object of at most chainWidth values all
+// of whose others are leaves.
+func chainNext(v interface{}) (next interface{}, leaves int, ok bool) {
+	var take = func(e interface{}) bool {
+		if leaf(e) {
+			leaves++
+			return true
+		}
+		if ok {
+			return false
+		}
+		next, ok = e, true
+		return true
+	}
+	switch l := v.(type) {
+	case []interface{}:
+		if len(l) > chainWidth {
+			return nil, 0, false
+		}
+		for _, e := range l {
+			if !take(e) {
+				return nil, 0, false
+			}
+		}
+	case map[string]interface{}:
+		if len(l) > chainWidth {
+			return nil, 0, false
+		}
+		for _, e := range l {
+			if !take(e) {
+				return nil, 0, false
+			}
+		}
+	}
+	if !ok {
+		next = nil
+	}
+	return next, leaves, ok
+}
+
+// isLevel reports whether v is a list or object of at most chainWidth values.
+func isLevel(v interface{}) bool {
+	switch l := v.(type) {
+	case []interface{}:
+		return len(l) <= chainWidth
+	case map[string]interface{}:
+		return len(l) <= chainWidth
+	}
+	return false
+}
+
+// chainLeaves is how many values v, a level of leaves, holds.
+func chainLeaves(v interface{}) int {
+	switch l := v.(type) {
+	case []interface{}:
+		return len(l)
+	case map[string]interface{}:
+		return len(l)
+	}
+	return 0
+}
+
+// chainWidth is the most values a level of a chain holds, and chainCount
+// the longest chain inPlaceSkip follows.
+const (
+	chainWidth = 4
+	chainCount = 1 << 12
+)
 
 // directInline is the most steps leafEquals spends on a pair of other values
 // before it takes a step.
@@ -1464,13 +1569,8 @@ const directInline = 16
 
 // jsonEquals is directEquals on values JSON decodes to, one step of the
 // budget per value; it sets the budget below zero, and its result is then
-// meaningless, on any other value or when the budget runs out, and to
-// jsonTooDeep past jsonDepth levels.
-func jsonEquals(lhs interface{}, rhs interface{}, budget *int, depth int) bool {
-	if depth > jsonDepth {
-		*budget = jsonTooDeep
-		return false
-	}
+// meaningless, on any other value or when the budget runs out.
+func jsonEquals(lhs interface{}, rhs interface{}, budget *int) bool {
 	if *budget--; *budget < 0 {
 		return false
 	}
@@ -1486,7 +1586,7 @@ func jsonEquals(lhs interface{}, rhs interface{}, budget *int, depth int) bool {
 			return false
 		}
 		for i := range l {
-			if !jsonEquals(l[i], r[i], budget, depth+1) {
+			if !jsonEquals(l[i], r[i], budget) {
 				return false
 			}
 		}
@@ -1503,7 +1603,7 @@ func jsonEquals(lhs interface{}, rhs interface{}, budget *int, depth int) bool {
 				*budget = -1
 				return false
 			}
-			if !jsonEquals(lv, rv, budget, depth+1) {
+			if !jsonEquals(lv, rv, budget) {
 				return false
 			}
 		}
@@ -1513,13 +1613,8 @@ func jsonEquals(lhs interface{}, rhs interface{}, budget *int, depth int) bool {
 	return false
 }
 
-// leafListLength is the most values leafEquals compares in place, and
-// jsonDepth the deepest nesting; jsonTooDeep marks a value past it.
-const (
-	leafListLength = 64
-	jsonDepth      = 32
-	jsonTooDeep    = -2
-)
+// leafListLength is the most values leafEquals compares in place.
+const leafListLength = 64
 
 // node is the identity of the list or map v, reached from source; box is
 // the interface that holds v, and parent the identity of the list or map

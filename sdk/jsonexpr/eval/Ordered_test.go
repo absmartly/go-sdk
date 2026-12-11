@@ -104,68 +104,123 @@ func TestOrderedWalkKeepsItsDifference(t *testing.T) {
 	}
 }
 
-// A deep chain is not tried in place at every level: one past jsonDepth
-// gives up at once, so the in-place check costs a bounded amount per
-// element and a chain of n values costs O(n), not O(n*leafListLength).
-// Lists and objects up to jsonDepth levels are still compared in place.
-func TestInPlaceGivesUpAtOnceOnDeepValues(t *testing.T) {
-	var lists = func(n int) interface{} {
-		var v interface{} = "x"
-		for i := 0; i < n; i++ {
+// testChain is a chain of n one-value lists or objects ending in "x".
+func testChain(kind string, n int) interface{} {
+	var v interface{} = "x"
+	for i := 0; i < n; i++ {
+		if kind == "lists" {
 			v = []interface{}{v}
-		}
-		return v
-	}
-	var objects = func(n int) interface{} {
-		var v interface{} = "x"
-		for i := 0; i < n; i++ {
+		} else {
 			v = map[string]interface{}{"k": v}
 		}
-		return v
 	}
-	for name, chain := range map[string]func(int) interface{}{"lists": lists, "objects": objects} {
-		var budget = leafListLength
-		jsonEquals(chain(1000), chain(1000), &budget, 0)
-		if budget != jsonTooDeep {
-			t.Errorf("a chain of 1000 %s left budget %d, want jsonTooDeep", name, budget)
+	return v
+}
+
+// A chain is compared in place while it fits the in-place budget; past it,
+// inPlaceSkip says how many levels below are also too long, so the next try
+// is the first level whose rest of the chain fits.
+func TestInPlaceSkipsOnlyWhatIsTooLong(t *testing.T) {
+	// A chain of n one-value levels ending in a leaf is n+1 values.
+	var fits = leafListLength - 1
+	for _, kind := range []string{"lists", "objects"} {
+		if equal, ok := leafEquals(testChain(kind, fits), testChain(kind, fits)); !ok || !equal {
+			t.Errorf("%s %d levels deep: equal=%v ok=%v, want compared in place and equal", kind, fits, equal, ok)
 		}
-		if equal, ok := leafEquals(chain(jsonDepth), chain(jsonDepth)); !ok || !equal {
-			t.Errorf("%s %d levels deep: equal=%v ok=%v, want compared in place and equal", name, jsonDepth, equal, ok)
+		for _, n := range []int{fits + 1, fits + 2, 100, 1000} {
+			var lhs = testChain(kind, n)
+			var _, ok, skip = leafCompare(lhs, testChain(kind, n))
+			if ok {
+				t.Fatalf("%s %d levels deep were compared in place", kind, n)
+			}
+			if want := n - fits - 1; skip != want {
+				t.Errorf("%s %d levels deep: skip %d, want %d", kind, n, skip, want)
+			}
+			// The level after the skipped ones fits.
+			var v = lhs
+			for i := 0; i <= skip+1; i++ {
+				v, _, _ = chainNext(v)
+			}
+			if _, ok := leafEquals(v, v); !ok {
+				t.Errorf("%s %d levels deep: the level after the skip does not fit", kind, n)
+			}
 		}
-		if _, ok := leafEquals(chain(jsonDepth+1), chain(jsonDepth+1)); ok {
-			t.Errorf("%s %d levels deep, past jsonDepth, were compared in place", name, jsonDepth+1)
+		var _, _, skip = leafCompare(testChain(kind, 3*chainCount), testChain(kind, 3*chainCount))
+		if want := chainCount - 1; skip != want {
+			t.Errorf("%s %d levels deep: skip %d, want %d", kind, 3*chainCount, skip, want)
 		}
 	}
-	if jsonDepth < 24 || jsonDepth > 48 {
-		t.Errorf("jsonDepth %d: decoded values of up to 24 levels must stay in place, and deep chains must not cost each level many steps", jsonDepth)
+	// A level may hold leaves beside the value continuing the chain, which
+	// count against the budget; two values that are not leaves end it.
+	var pairs interface{} = "x"
+	for i := 0; i < 100; i++ {
+		pairs = []interface{}{pairs, "x"}
+	}
+	// Each level costs 2 of the budget, the end leaf 1: the last 31 levels
+	// fit, so the first 69 do not.
+	if _, _, skip := leafCompare(pairs, pairs); skip != 68 {
+		t.Errorf("a chain of 100 [next, leaf] levels: skip %d, want 68", skip)
+	}
+	var fork = []interface{}{testChain("lists", 100), testChain("lists", 100)}
+	if _, _, skip := leafCompare(fork, fork); skip != -1 {
+		t.Errorf("a list of two chains: skip %d, want -1", skip)
 	}
 }
 
-// Below a pair the in-place comparison found too deep, the next jsonDepth
-// levels are not tried in place again: a deep chain of objects or lists
-// is tried in place once every jsonDepth levels, not at every level.
-func TestDeepChainsAreTriedInPlaceOncePerJSONDepth(t *testing.T) {
+// A chain of n lists or objects is tried in place about once per
+// chainCount levels, and one just past the in-place budget once or twice,
+// recording only the levels the budget cannot hold.
+func TestDeepChainsAreTriedInPlaceRarely(t *testing.T) {
 	for _, kind := range []string{"lists", "objects"} {
-		var mk = func(n int) interface{} {
-			var v interface{} = "x"
-			for i := 0; i < n; i++ {
-				if kind == "lists" {
-					v = []interface{}{v}
-				} else {
-					v = map[string]interface{}{"k": v}
-				}
+		for _, c := range []struct{ n, tries, records int }{
+			// Tries count the leaf 1.0 beside the chain too.
+			{20000, 20000/chainCount + 4, -1},
+			{leafListLength, 3, 2},
+			{leafListLength + 10, 3, 12},
+		} {
+			var tr tracker
+			var lhs, rhs = testChain(kind, c.n), testChain(kind, c.n)
+			// Each side holds the chain and a leaf, so the chain is an element.
+			if !tr.run(reflect.ValueOf([]interface{}{lhs, 1.0}), reflect.ValueOf([]interface{}{rhs, 1.0}), false) {
+				t.Fatalf("%s: equal chains compared unequal", kind)
 			}
-			return v
+			if tr.inPlace > c.tries {
+				t.Errorf("%s: a chain of %d was tried in place %d times, want at most %d", kind, c.n, tr.inPlace, c.tries)
+			}
+			if c.records >= 0 && len(tr.records) > c.records {
+				t.Errorf("%s: a chain of %d recorded %d pairs, want at most %d", kind, c.n, len(tr.records), c.records)
+			}
 		}
-		const n = 20000
+	}
+}
+
+// A leaf beside the value continuing a long chain is still compared: two
+// chains of [next, leaf] lists that differ in one leaf deep inside are
+// unequal, on the tracked path, in both orders.
+func TestChainsDifferingInALeafBesideTheChain(t *testing.T) {
+	var mk = func(n int, at int, leaf string) interface{} {
+		var v interface{} = "end"
+		for i := 0; i < n; i++ {
+			var l = "x"
+			if i == at {
+				l = leaf
+			}
+			v = []interface{}{v, l}
+		}
+		return v
+	}
+	for _, at := range []int{10, 500, 2500} {
+		var lhs, rhs = mk(3000, at, "x"), mk(3000, at, "y")
+		var e Evaluator
+		if e.Compare(reflect.ValueOf([]interface{}{lhs, 1.0}), reflect.ValueOf([]interface{}{rhs, 1.0})) != nil {
+			t.Errorf("chains differing in a leaf at level %d compared equal", at)
+		}
+		if e.Compare(reflect.ValueOf([]interface{}{rhs, 1.0}), reflect.ValueOf([]interface{}{lhs, 1.0})) != nil {
+			t.Errorf("chains differing in a leaf at level %d compared equal (reversed)", at)
+		}
 		var tr tracker
-		if !tr.run(reflect.ValueOf([]interface{}{mk(n)}), reflect.ValueOf([]interface{}{mk(n)}), false) {
-			t.Fatalf("%s: equal chains compared unequal", kind)
-		}
-		// A try finds the chain too deep jsonDepth+1 levels down, and then
-		// jsonDepth levels are skipped: one try per jsonDepth+1 levels.
-		if want := n / (jsonDepth + 1); tr.inPlace < want-2 || tr.inPlace > want+2 {
-			t.Errorf("%s: a chain of %d was tried in place %d times, want about %d", kind, n, tr.inPlace, want)
+		if tr.run(reflect.ValueOf([]interface{}{lhs, 1.0}), reflect.ValueOf([]interface{}{rhs, 1.0}), false) {
+			t.Errorf("tracked path: chains differing in a leaf at level %d compared equal", at)
 		}
 	}
 }

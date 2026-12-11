@@ -457,8 +457,9 @@ func TestCompareOneDifferentValueOfALargeObject(t *testing.T) {
 
 // One path deeper than the in-place limit does not stop the small values
 // beside it from being compared in place: a list of small objects next to
-// a deep chain, and a list of chains just under the limit, allocate a few
-// hundred bytes per element at most on the tracked path.
+// a deep chain, and lists of chains of any length up to twice the in-place
+// budget, allocate a few hundred bytes per element at most on the tracked
+// path.
 func TestCompareSmallValuesBesideADeepOneStayInPlace(t *testing.T) {
 	var chain = func(d int, leaf interface{}) interface{} {
 		var v = leaf
@@ -487,6 +488,41 @@ func TestCompareSmallValuesBesideADeepOneStayInPlace(t *testing.T) {
 			var l = make([]interface{}, n)
 			for i := range l {
 				l[i] = chain(31, small(i))
+			}
+			return l
+		},
+		"a list of chains 32 deep": func(n int) interface{} {
+			var l = make([]interface{}, n)
+			for i := range l {
+				l[i] = chain(32, small(i))
+			}
+			return l
+		},
+		"a list of chains 33 deep": func(n int) interface{} {
+			var l = make([]interface{}, n)
+			for i := range l {
+				l[i] = chain(33, small(i))
+			}
+			return l
+		},
+		"a list of chains 40 deep": func(n int) interface{} {
+			var l = make([]interface{}, n)
+			for i := range l {
+				l[i] = chain(40, small(i))
+			}
+			return l
+		},
+		"a list of chains 61 deep": func(n int) interface{} {
+			var l = make([]interface{}, n)
+			for i := range l {
+				l[i] = chain(61, small(i))
+			}
+			return l
+		},
+		"a list of chains 40 deep ending in two small objects": func(n int) interface{} {
+			var l = make([]interface{}, n)
+			for i := range l {
+				l[i] = chain(40, []interface{}{small(i), small(i + 1)})
 			}
 			return l
 		},
