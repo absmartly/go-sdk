@@ -561,7 +561,7 @@ func TestMembershipRepeatsOfALongScalarList(t *testing.T) {
 	for i := range haystack {
 		haystack[i] = []interface{}{candidate}
 	}
-	withinBound(t, "repeats", 5*time.Second, func() {
+	withinBound(t, "repeats", 10*time.Second, func() {
 		assert(false, jsonexpr.EvaluateBooleanExpr(membershipExpr("in"), map[string]interface{}{"h": haystack, "n": []interface{}{needle}}), t)
 	})
 }

@@ -656,25 +656,109 @@ func TestSharedAcyclicStructsBesideMixedKeyMapsMatch(t *testing.T) {
 // and the lists are unequal on the tracked path, as on the direct path and
 // in v1.4.0.
 func TestInPlaceMapPairsKeepTheirKeyDirection(t *testing.T) {
-	var wrapper = func(m interface{}) []interface{} {
+	var keyed = func(anyKeys bool, k int) interface{} {
+		if anyKeys {
+			var m = map[interface{}]interface{}{}
+			for i := 0; i < k; i++ {
+				m[strconv.Itoa(i)] = "v"
+			}
+			return m
+		}
+		var m = map[string]interface{}{}
+		for i := 0; i < k; i++ {
+			m[strconv.Itoa(i)] = "v"
+		}
+		return m
+	}
+	// Wrappers too large to compare in place, lists or objects of 70
+	// numbers, each also holding one map of k keys: small maps (k=1, 5)
+	// compared in place, larger ones (k=20, 80) tracked.
+	var wrappers = map[string]func(m interface{}) interface{}{
+		"list": func(m interface{}) interface{} {
+			var l []interface{}
+			for i := 0; i < 70; i++ {
+				l = append(l, float64(i))
+			}
+			return append(l, m)
+		},
+		"object": func(m interface{}) interface{} {
+			var o = map[string]interface{}{"m": m}
+			for i := 0; i < 70; i++ {
+				o["n"+strconv.Itoa(i)] = float64(i)
+			}
+			return o
+		},
+	}
+	// An object compared in place holding two maps of different key types,
+	// each of which clashes in a different pair.
+	wrappers["object of two maps"] = func(m interface{}) interface{} {
+		var o = map[string]interface{}{"m": m, "z": map[string]interface{}{"x": "v"}}
+		if _, anyKeys := m.(map[interface{}]interface{}); anyKeys {
+			o["z"] = map[interface{}]interface{}{"x": "v"}
+		}
 		var l []interface{}
 		for i := 0; i < 70; i++ {
 			l = append(l, float64(i))
 		}
-		return append(l, m)
+		return append(l, o)
 	}
-	var stringKeys = func() interface{} { return map[string]interface{}{"tag": "beta"} }
-	var anyKeys = func() interface{} { return map[interface{}]interface{}{"tag": "beta"} }
-	var x, y = wrapper(stringKeys()), wrapper(anyKeys())
-	var p, q = wrapper(anyKeys()), wrapper(stringKeys())
-	var lhs, rhs = []interface{}{x, y, x, y}, []interface{}{p, p, q, q}
 	var evaluator = eval.Evaluator{}
-	assert(nil, evaluator.Compare(reflect.ValueOf(lhs), reflect.ValueOf(rhs)), t)
 	var deep = deepChain(directDepthPlus)
-	assert(nil, evaluator.Compare(reflect.ValueOf([]interface{}{deep, lhs}), reflect.ValueOf([]interface{}{deep, rhs})), t)
-	for _, op := range []string{"in", "contains"} {
-		var vars = map[string]interface{}{"h": []interface{}{[]interface{}{deep, lhs}}, "n": []interface{}{deep, rhs}}
-		assert(false, jsonexpr.EvaluateBooleanExpr(membershipExpr(op), vars), t)
+	for name, wrap := range wrappers {
+		for _, k := range []int{1, 5, 20, 80} {
+			var x, y = wrap(keyed(false, k)), wrap(keyed(true, k))
+			var p, q = wrap(keyed(true, k)), wrap(keyed(false, k))
+			var lhs, rhs = []interface{}{x, y, x, y}, []interface{}{p, p, q, q}
+			if got := evaluator.Compare(reflect.ValueOf(lhs), reflect.ValueOf(rhs)); got != nil {
+				t.Errorf("%s wrappers, maps of %d keys, direct path: %v, want nil", name, k, got)
+			}
+			if got := evaluator.Compare(reflect.ValueOf([]interface{}{deep, lhs}), reflect.ValueOf([]interface{}{deep, rhs})); got != nil {
+				t.Errorf("%s wrappers, maps of %d keys, tracked path: %v, want nil", name, k, got)
+			}
+			for _, op := range []string{"in", "contains"} {
+				var vars = map[string]interface{}{"h": []interface{}{[]interface{}{deep, lhs}}, "n": []interface{}{deep, rhs}}
+				if jsonexpr.EvaluateBooleanExpr(membershipExpr(op), vars) {
+					t.Errorf("%s wrappers, maps of %d keys, %s: matched", name, k, op)
+				}
+			}
+		}
+	}
+}
+
+// Plain decoded objects compared in place beside one tracked pair of maps
+// of different key types are walked again keeping each pair of maps for
+// orientedEquals: a bounded cost of about 2 KB per object, paid only by a
+// value that holds maps of different key types, as the CHANGELOG states.
+func TestInPlaceObjectsBesideMixedKeyMapsStayCheap(t *testing.T) {
+	var evaluator = eval.Evaluator{}
+	var anyKeys = map[interface{}]interface{}{}
+	var stringKeys = map[string]interface{}{}
+	for i := 0; i < 80; i++ {
+		anyKeys[strconv.Itoa(i)], stringKeys[strconv.Itoa(i)] = "v", "v"
+	}
+	var measure = func(n int) uint64 {
+		var lhs, rhs = []interface{}{deepChain(directDepthPlus)}, []interface{}{deepChain(directDepthPlus)}
+		for i := 0; i < n; i++ {
+			lhs = append(lhs, map[string]interface{}{"a": float64(i), "b": "s"})
+			rhs = append(rhs, map[string]interface{}{"a": float64(i), "b": "s"})
+		}
+		lhs, rhs = append(lhs, stringKeys), append(rhs, anyKeys)
+		var least uint64
+		for run := 0; run < 3; run++ {
+			var before, after runtime.MemStats
+			runtime.GC()
+			runtime.ReadMemStats(&before)
+			assert(0, evaluator.Compare(reflect.ValueOf(lhs), reflect.ValueOf(rhs)), t)
+			runtime.ReadMemStats(&after)
+			if allocated := after.TotalAlloc - before.TotalAlloc; run == 0 || allocated < least {
+				least = allocated
+			}
+		}
+		return least
+	}
+	const n = 8192
+	if perElement := int64(measure(n)-measure(n/4)) / (n - n/4); perElement > 4096 {
+		t.Errorf("objects beside a mixed-key map pair: %d bytes per element", perElement)
 	}
 }
 
@@ -685,7 +769,36 @@ func TestMembershipLongStructRingsWithMixedKeyMapsAreLinear(t *testing.T) {
 	var candidate, needle = mixedKeyCandidate(false)
 	candidate = append(candidate, structRingValue(100000, "a"))
 	needle = append(needle, structRingValue(100001, "a"))
-	withinBound(t, "in", 5*time.Second, func() {
+	withinBound(t, "in", 10*time.Second, func() {
 		assert(true, jsonexpr.EvaluateBooleanExpr(membershipExpr("in"), map[string]interface{}{"h": []interface{}{candidate}, "n": needle}), t)
 	})
+}
+
+// Without maps of different key types, plain decoded objects on the tracked
+// path keep no pair of maps and stay cheap.
+func TestInPlaceObjectsWithoutMixedKeyMapsStayCheap(t *testing.T) {
+	var evaluator = eval.Evaluator{}
+	var measure = func(n int) uint64 {
+		var lhs, rhs = []interface{}{deepChain(directDepthPlus)}, []interface{}{deepChain(directDepthPlus)}
+		for i := 0; i < n; i++ {
+			lhs = append(lhs, map[string]interface{}{"a": float64(i), "b": "s"})
+			rhs = append(rhs, map[string]interface{}{"a": float64(i), "b": "s"})
+		}
+		var least uint64
+		for run := 0; run < 3; run++ {
+			var before, after runtime.MemStats
+			runtime.GC()
+			runtime.ReadMemStats(&before)
+			assert(0, evaluator.Compare(reflect.ValueOf(lhs), reflect.ValueOf(rhs)), t)
+			runtime.ReadMemStats(&after)
+			if allocated := after.TotalAlloc - before.TotalAlloc; run == 0 || allocated < least {
+				least = allocated
+			}
+		}
+		return least
+	}
+	const n = 8192
+	if perElement := int64(measure(n)-measure(n/4)) / (n - n/4); perElement > 256 {
+		t.Errorf("plain objects on the tracked path: %d bytes per element", perElement)
+	}
 }

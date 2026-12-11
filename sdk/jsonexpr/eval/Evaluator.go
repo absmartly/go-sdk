@@ -366,11 +366,11 @@ func (s *session) strictEquals(lhs reflect.Value, rhs reflect.Value) bool {
 func trackedEquals(lhs reflect.Value, rhs reflect.Value, strict bool, s *session) bool {
 	var t = tracker{resolved: s.resolved, unequal: s.unequal}
 	var equal = t.run(lhs, rhs, strict)
-	if equal && (t.asymmetric || t.mixedInPlace) && t.mapsInPlace {
-		// orientedEquals checks the key types of the maps in each group of
-		// values found equal; a map compared in place is in none, so walk
-		// again giving every map an identity.
-		t = tracker{resolved: t.resolved, unequal: t.unequal, mapsTracked: true}
+	if equal && t.asymmetric && t.mapsLeftOut {
+		// orientedEquals needs every pair of maps, also those compared in
+		// place, which the first walk did not keep: walk again keeping them.
+		// Only a walk that met maps of different key types pays for this.
+		t = tracker{resolved: t.resolved, unequal: t.unequal, keepMaps: true}
 		equal = t.run(lhs, rhs, strict)
 	}
 	if equal && t.asymmetric {
@@ -408,12 +408,13 @@ func trackedEquals(lhs reflect.Value, rhs reflect.Value, strict bool, s *session
 // about 80 clashing candidates holding cycles of 300 maps reach it, and
 // later candidates that need the ordered walk are then unequal.
 func (t *tracker) orientedEquals(lhs reflect.Value, rhs reflect.Value, s *session) bool {
+	t.addInPlaceMaps()
 	var lreach, lcyclic = t.reach(t.roots[0])
 	var rreach, rcyclic = t.reach(t.roots[1])
 	type keyTypes struct{ lhs, rhs []reflect.Type }
 	var groups = map[int]*keyTypes{}
-	for id, key := range t.keyTypes {
-		if key == nil || (!lreach[id] && !rreach[id]) {
+	for id, keys := range t.keyTypes {
+		if keys == nil || (!lreach[id] && !rreach[id]) {
 			continue
 		}
 		var root = t.find(id)
@@ -422,11 +423,13 @@ func (t *tracker) orientedEquals(lhs reflect.Value, rhs reflect.Value, s *sessio
 			g = &keyTypes{}
 			groups[root] = g
 		}
-		if lreach[id] {
-			g.lhs = appendType(g.lhs, key)
-		}
-		if rreach[id] {
-			g.rhs = appendType(g.rhs, key)
+		for _, key := range keys {
+			if lreach[id] {
+				g.lhs = appendType(g.lhs, key)
+			}
+			if rreach[id] {
+				g.rhs = appendType(g.rhs, key)
+			}
 		}
 	}
 	var assignable = true
@@ -992,19 +995,16 @@ type tracker struct {
 	ordered    bool
 	pairs      map[[2]int]bool
 	asymmetric bool
-	// mapsInPlace is set when a pair of maps was compared in place, so has
-	// no identity and no recorded key type; mapsTracked stops that, for the
-	// walk trackedEquals makes again when orientedEquals needs every map.
-	mapsInPlace, mapsTracked bool
-	// mixedInPlace is set when a pair of maps compared in place had keys of
-	// different types: the walk is then asymmetric too.
-	mixedInPlace bool
 	// For orientedEquals: the identities of the two values compared, the
 	// lists and maps found inside each identity, and the key type of each
 	// non-empty map.
 	roots    [2]int
 	children [][]int
-	keyTypes []reflect.Type
+	keyTypes [][]reflect.Type
+	// inPlaceMaps holds the pairs of maps compared in place when keepMaps
+	// (see recordKeys); mapsLeftOut says some were compared and not kept.
+	inPlaceMaps           []mapPair
+	keepMaps, mapsLeftOut bool
 	// unequal is the session's failed pairs. records and failAt let a
 	// difference mark every pair it was found in as unequal too.
 	unequal map[[2]identity]bool
@@ -1380,10 +1380,10 @@ func (t *tracker) step(p tracked) bool {
 		if deep < 0 && lv.Kind() == reflect.Interface && rv.Kind() == reflect.Interface && lv.CanInterface() && rv.CanInterface() {
 			t.inPlace++
 			var budget = leafListLength
-			var maps bool
-			var equal = jsonEqualsMaps(lv.Interface(), rv.Interface(), &budget, &maps)
-			if budget >= 0 && !(maps && t.mapsTracked) {
-				t.mapsInPlace = t.mapsInPlace || maps
+			var keys = mapKeys{keep: t.keepMaps}
+			var equal = jsonEqualsKeys(lv.Interface(), rv.Interface(), &budget, &keys)
+			if budget >= 0 {
+				t.recordKeys(lid, rid, keys)
 				if !equal {
 					return false
 				}
@@ -1419,14 +1419,10 @@ func (t *tracker) pushElements(lhs []interface{}, rhs []interface{}, lid int, ri
 		}
 		if deep < 0 {
 			t.inPlace++
-			var maps, mixed bool
-			var equal, ok = leafEqualsMaps(le, re, &maps, &mixed)
-			if ok && maps && t.mapsTracked {
-				ok = false
-			}
+			var keys = mapKeys{keep: t.keepMaps}
+			var equal, ok = leafEqualsKeys(le, re, &keys)
 			if ok {
-				t.mapsInPlace = t.mapsInPlace || maps
-				t.mixedInPlace = t.mixedInPlace || mixed
+				t.recordKeys(lid, rid, keys)
 				if !equal {
 					return false
 				}
@@ -1458,30 +1454,62 @@ func leaf(v interface{}) bool {
 // them costs no memory per element. ok is false when the elements need a
 // step.
 func leafEquals(lhs interface{}, rhs interface{}) (equal bool, ok bool) {
-	var maps, mixed bool
-	return leafEqualsMaps(lhs, rhs, &maps, &mixed)
+	var keys mapKeys
+	return leafEqualsKeys(lhs, rhs, &keys)
 }
 
-// leafEqualsMaps is leafEquals, also setting maps when it compares two maps
-// in place, and mixed when their key types differ.
-func leafEqualsMaps(lhs interface{}, rhs interface{}, maps *bool, mixed *bool) (equal bool, ok bool) {
+// mapKeys collects the pairs of maps compared in place, which the tracked
+// path keeps so orientedEquals can give them identities like the maps it
+// tracks (see recordKeys).
+type mapKeys struct {
+	pairs []mapPair
+	// keep keeps the pairs; otherwise any and mixed only say whether there
+	// were pairs, and pairs of different key types.
+	keep, any, mixed bool
+}
+
+// mapPair is a pair of maps compared in place: their addresses and types,
+// and the pair of lists or maps they were found in.
+type mapPair struct {
+	lhs, rhs         uintptr
+	lhsType, rhsType reflect.Type
+	nonEmpty         bool
+	lid, rid         int
+}
+
+func (k *mapKeys) add(lhs reflect.Value, rhs reflect.Value) {
+	if lhs.Type().Key() != rhs.Type().Key() {
+		k.mixed = true
+	}
+	if !k.keep {
+		k.any = true
+		return
+	}
+	k.pairs = append(k.pairs, mapPair{lhs: lhs.Pointer(), rhs: rhs.Pointer(), lhsType: lhs.Type(), rhsType: rhs.Type(), nonEmpty: lhs.Len() > 0})
+}
+
+// leafEqualsKeys is leafEquals, also collecting in keys the key types of the
+// maps it compares in place.
+func leafEqualsKeys(lhs interface{}, rhs interface{}, keys *mapKeys) (equal bool, ok bool) {
 	var budget = leafListLength
-	if equal = jsonEqualsMaps(lhs, rhs, &budget, maps); budget >= 0 {
+	if equal = jsonEqualsKeys(lhs, rhs, &budget, keys); budget >= 0 {
 		return equal, true
 	}
 	// Any other small pair, such as a pointer to a short list or an object
 	// holding a typed list, is compared as directEquals does within
-	// directInline steps; a larger one takes a step.
+	// directInline steps; a larger one takes a step. The maps of the attempt
+	// that gave up are not the ones compared.
+	*keys = mapKeys{keep: keys.keep}
 	budget = directInline
-	equal = directEqualsMaps(reflect.ValueOf(lhs), reflect.ValueOf(rhs), &budget, maps, mixed)
+	equal = directEqualsKeys(reflect.ValueOf(lhs), reflect.ValueOf(rhs), &budget, keys)
 	return equal, budget >= 0
 }
 
-// directEqualsMaps is directEquals, also setting maps when it meets a pair of
-// maps, and mixed when their key types differ. It
+// directEqualsKeys is directEquals, also collecting in keys the key types of
+// the maps it compares. It
 // spends at most budget steps and sets the budget below zero when that is
 // not enough, as directEquals does.
-func directEqualsMaps(lhs reflect.Value, rhs reflect.Value, budget *int, maps *bool, mixed *bool) bool {
+func directEqualsKeys(lhs reflect.Value, rhs reflect.Value, budget *int, keys *mapKeys) bool {
 	if *budget--; *budget < 0 {
 		return false
 	}
@@ -1491,10 +1519,7 @@ func directEqualsMaps(lhs reflect.Value, rhs reflect.Value, budget *int, maps *b
 	}
 	switch {
 	case lhs.Kind() == reflect.Map && rhs.Kind() == reflect.Map:
-		*maps = true
-		if lhs.Type().Key() != rhs.Type().Key() {
-			*mixed = true
-		}
+		keys.add(lhs, rhs)
 		if lhs.Len() != rhs.Len() {
 			return false
 		}
@@ -1504,7 +1529,7 @@ func directEqualsMaps(lhs reflect.Value, rhs reflect.Value, budget *int, maps *b
 				return false
 			}
 			var rv = rhs.MapIndex(iter.Key())
-			if !rv.IsValid() || !directEqualsMaps(iter.Value(), rv, budget, maps, mixed) {
+			if !rv.IsValid() || !directEqualsKeys(iter.Value(), rv, budget, keys) {
 				return false
 			}
 		}
@@ -1514,7 +1539,7 @@ func directEqualsMaps(lhs reflect.Value, rhs reflect.Value, budget *int, maps *b
 			return false
 		}
 		for i := 0; i < lhs.Len(); i++ {
-			if !directEqualsMaps(lhs.Index(i), rhs.Index(i), budget, maps, mixed) {
+			if !directEqualsKeys(lhs.Index(i), rhs.Index(i), budget, keys) {
 				return false
 			}
 		}
@@ -1679,13 +1704,13 @@ const directInline = 16
 // budget per value; it sets the budget below zero, and its result is then
 // meaningless, on any other value or when the budget runs out.
 func jsonEquals(lhs interface{}, rhs interface{}, budget *int) bool {
-	var maps bool
-	return jsonEqualsMaps(lhs, rhs, budget, &maps)
+	var keys mapKeys
+	return jsonEqualsKeys(lhs, rhs, budget, &keys)
 }
 
-// jsonEqualsMaps is jsonEquals, also setting maps when it compares two
-// objects.
-func jsonEqualsMaps(lhs interface{}, rhs interface{}, budget *int, maps *bool) bool {
+// jsonEqualsKeys is jsonEquals, also collecting in keys the key type of the
+// objects it compares.
+func jsonEqualsKeys(lhs interface{}, rhs interface{}, budget *int, keys *mapKeys) bool {
 	if *budget--; *budget < 0 {
 		return false
 	}
@@ -1701,7 +1726,7 @@ func jsonEqualsMaps(lhs interface{}, rhs interface{}, budget *int, maps *bool) b
 			return false
 		}
 		for i := range l {
-			if !jsonEqualsMaps(l[i], r[i], budget, maps) {
+			if !jsonEqualsKeys(l[i], r[i], budget, keys) {
 				return false
 			}
 		}
@@ -1712,14 +1737,14 @@ func jsonEqualsMaps(lhs interface{}, rhs interface{}, budget *int, maps *bool) b
 			*budget = -1
 			return false
 		}
-		*maps = true
+		keys.add(reflect.ValueOf(l), reflect.ValueOf(r))
 		for k, lv := range l {
 			var rv, found = r[k]
 			if !found {
 				*budget = -1
 				return false
 			}
-			if !jsonEqualsMaps(lv, rv, budget, maps) {
+			if !jsonEqualsKeys(lv, rv, budget, keys) {
 				return false
 			}
 		}
@@ -1774,9 +1799,54 @@ func (t *tracker) node(v reflect.Value, box reflect.Value, source reflect.Value,
 	var id = t.fresh()
 	t.ids[key] = id
 	if v.Kind() == reflect.Map && v.Len() > 0 {
-		t.keyTypes[id] = v.Type().Key()
+		t.keyTypes[id] = appendType(t.keyTypes[id], v.Type().Key())
 	}
 	return id, key
+}
+
+// recordKeys keeps the pairs of maps compared in place inside the pair lid
+// and rid when the walk keeps them, and notes otherwise that some were left
+// out. Only orientedEquals needs them, to group them with the maps the walk
+// tracks; a pair of different key types makes the walk asymmetric.
+func (t *tracker) recordKeys(lid int, rid int, keys mapKeys) {
+	t.asymmetric = t.asymmetric || keys.mixed
+	t.mapsLeftOut = t.mapsLeftOut || keys.any
+	for _, pair := range keys.pairs {
+		pair.lid, pair.rid = lid, rid
+		t.inPlaceMaps = append(t.inPlaceMaps, pair)
+	}
+}
+
+// addInPlaceMaps gives the maps compared in place identities, as node does
+// for the maps the walk tracks, joined pair by pair, below the pair they
+// were found in, with their key types: orientedEquals then checks them in
+// their groups with the other maps they were found equal to.
+func (t *tracker) addInPlaceMaps() {
+	for _, pair := range t.inPlaceMaps {
+		var l = t.mapID(pair.lhs, pair.lhsType, pair.nonEmpty)
+		var r = t.mapID(pair.rhs, pair.rhsType, pair.nonEmpty)
+		t.children[pair.lid] = append(t.children[pair.lid], l)
+		t.children[pair.rid] = append(t.children[pair.rid], r)
+		t.joined(l, r)
+	}
+	t.inPlaceMaps = nil
+}
+
+// mapID is the identity node gives the map at address of type typ.
+func (t *tracker) mapID(address uintptr, typ reflect.Type, nonEmpty bool) int {
+	var key = identity{space: spaceAddress, address: address, typ: typ, length: -1}
+	if id, ok := t.ids[key]; ok {
+		return id
+	}
+	if t.ids == nil {
+		t.ids = map[identity]int{}
+	}
+	var id = t.fresh()
+	t.ids[key] = id
+	if nonEmpty {
+		t.keyTypes[id] = []reflect.Type{typ.Key()}
+	}
+	return id
 }
 
 func (t *tracker) fresh() int {
