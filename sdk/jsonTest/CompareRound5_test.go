@@ -254,3 +254,103 @@ func TestCompareLargeListsOfSmallValuesPastTheBudget(t *testing.T) {
 		assert(nil, evaluator.Compare(reflect.ValueOf(lhs), reflect.ValueOf(rhs)), t)
 	}
 }
+
+// deepChain is a list nested n levels deep, deep enough to take the
+// comparison past the direct path.
+func deepChain(n int) interface{} {
+	var value interface{} = "leaf"
+	for i := 0; i < n; i++ {
+		value = []interface{}{value}
+	}
+	return value
+}
+
+// On the tracked path, an element pair the in-place comparison cannot settle
+// (a decoded list against a typed list or a pointer to one) is still
+// compared, as v1.4.0 compared it.
+func TestCompareMixedListElementsOnTheTrackedPath(t *testing.T) {
+	var floats, typed = make([]interface{}, 70), make([]float64, 70)
+	for i := range floats {
+		floats[i], typed[i] = float64(i), float64(i)
+	}
+	var pointed = []interface{}{1.0}
+	var cases = []struct {
+		name     string
+		lhs, rhs interface{}
+	}{
+		{"decoded and typed strings", []interface{}{"a"}, []string{"a"}},
+		{"a list and a pointer to one", []interface{}{1.0}, &pointed},
+		{"70 decoded and typed floats", floats, typed},
+	}
+	var evaluator = eval.Evaluator{}
+	for _, c := range cases {
+		var lhs = []interface{}{deepChain(directDepthPlus), c.lhs}
+		var rhs = []interface{}{deepChain(directDepthPlus), c.rhs}
+		if result := evaluator.Compare(reflect.ValueOf(lhs), reflect.ValueOf(rhs)); result != 0 {
+			t.Errorf("%s: got %v, want 0", c.name, result)
+		}
+	}
+}
+
+// directDepthPlus is a nesting depth past the direct path's.
+const directDepthPlus = 4200
+
+type chainNode struct {
+	Next *chainNode
+	V    string
+}
+
+func nodeChain(n int, tail string) *chainNode {
+	var head = &chainNode{V: tail}
+	for i := 1; i < n; i++ {
+		head = &chainNode{Next: head, V: "v"}
+	}
+	return head
+}
+
+// A difference found in one shared Go value is remembered: in over thousands
+// of references to one long pointer chain, with a needle that differs only
+// at its tail, walks the chain once.
+func TestMembershipRepeatsOfALongPointerChain(t *testing.T) {
+	var chain = nodeChain(20000, "a")
+	var haystack = make([]interface{}, 3000)
+	for i := range haystack {
+		haystack[i] = chain
+	}
+	var needle = nodeChain(20000, "b")
+	for _, op := range []string{"in", "contains"} {
+		withinBound(t, op, 5*time.Second, func() {
+			assert(false, jsonexpr.EvaluateBooleanExpr(membershipExpr(op), map[string]interface{}{"h": haystack, "n": needle}), t)
+		})
+	}
+}
+
+type boxNode struct {
+	Next interface{}
+	V    string
+	Pad  [2]int
+}
+
+// boxChain is n structs, each held by value in an interface in the next.
+func boxChain(n int, tail string) interface{} {
+	var head interface{} = boxNode{V: tail}
+	for i := 1; i < n; i++ {
+		head = boxNode{Next: head, V: "v"}
+	}
+	return head
+}
+
+// The same holds for a long chain of structs held in interfaces.
+func TestMembershipRepeatsOfALongBoxedChain(t *testing.T) {
+	var chain = boxChain(5000, "a")
+	var haystack = make([]interface{}, 3000)
+	for i := range haystack {
+		haystack[i] = chain
+	}
+	var needle = boxChain(5000, "b")
+	for _, op := range []string{"in", "contains"} {
+		withinBound(t, op, 5*time.Second, func() {
+			assert(false, jsonexpr.EvaluateBooleanExpr(membershipExpr(op), map[string]interface{}{"h": haystack, "n": needle}), t)
+		})
+	}
+}
