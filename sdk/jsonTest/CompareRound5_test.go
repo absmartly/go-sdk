@@ -354,3 +354,33 @@ func TestMembershipRepeatsOfALongBoxedChain(t *testing.T) {
 		})
 	}
 }
+
+type structRing struct {
+	Next *structRing
+	Tag  string
+}
+
+func structRingValue(n int, tag string) *structRing {
+	var nodes = make([]*structRing, n)
+	for i := range nodes {
+		nodes[i] = &structRing{Tag: tag}
+	}
+	for i := range nodes {
+		nodes[i].Next = nodes[(i+1)%n]
+	}
+	return nodes[0]
+}
+
+// A struct ring reaches the ordered fallback through strictStep; it must be
+// bounded just like a list, map or pointer ring.
+func TestMembershipStructRingsWithMixedKeyMapsAreBounded(t *testing.T) {
+	var ringA, ringB = structRingValue(1000, "a"), structRingValue(1001, "a")
+	var candidate, needle = mixedKeyCandidate(false)
+	candidate = append(candidate, ringA)
+	needle = append(needle, ringB)
+	for _, op := range []string{"in", "contains"} {
+		withinBound(t, op, 2*time.Second, func() {
+			assert(true, jsonexpr.EvaluateBooleanExpr(membershipExpr(op), map[string]interface{}{"h": []interface{}{candidate}, "n": needle}), t)
+		})
+	}
+}

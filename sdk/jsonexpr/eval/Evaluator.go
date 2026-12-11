@@ -399,6 +399,8 @@ func trackedEquals(lhs reflect.Value, rhs reflect.Value, strict bool, s *session
 func (t *tracker) orientedEquals(lhs reflect.Value, rhs reflect.Value, s *session) bool {
 	var lreach, lcyclic = t.reach(t.roots[0])
 	var rreach, rcyclic = t.reach(t.roots[1])
+	lcyclic = lcyclic || t.cyclic
+	rcyclic = rcyclic || t.cyclic
 	type keyTypes struct{ lhs, rhs []reflect.Type }
 	var groups = map[int]*keyTypes{}
 	for id, key := range t.keyTypes {
@@ -976,6 +978,9 @@ type tracker struct {
 	ordered    bool
 	pairs      map[[2]int]bool
 	asymmetric bool
+	// cyclic is set when the strict walk revisits a pointer or boxed value;
+	// strictStep does not add its struct fields to the reach graph.
+	cyclic bool
 	// For orientedEquals: the identities of the two values compared, the
 	// lists and maps found inside each identity, and the key type of each
 	// non-empty map.
@@ -1216,6 +1221,7 @@ func (t *tracker) strictEnter(lhs reflect.Value, rhs reflect.Value, length int, 
 		return -1, false
 	}
 	if t.joined(t.strictID(lkey), t.strictID(rkey)) {
+		t.cyclic = true
 		return -2, false
 	}
 	return t.enter(lkey, rkey, up), true
@@ -1257,6 +1263,7 @@ func (t *tracker) boxEnter(lhs uintptr, rhs uintptr, typ reflect.Type, up int) (
 		return -1, false
 	}
 	if t.joined(t.strictID(lkey), t.strictID(rkey)) {
+		t.cyclic = true
 		return -2, false
 	}
 	return t.enter(lkey, rkey, up), true
