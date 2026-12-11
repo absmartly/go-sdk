@@ -599,3 +599,37 @@ func TestCloseSealsWhenItsOwnPublishResendsAFailedBatch(t *testing.T) {
 		t.Fatalf("Error events %v, want [%v]", errs, earlier)
 	}
 }
+
+// A publish that failed and put its batch back before the close took the
+// queue, but had not yet left the publishes in flight, is waited for by the
+// close: its error is not the close's when the close resends the batch
+// successfully.
+func TestCloseSealsWhenAFailedBatchIsResentBeforeItsPublishSettles(t *testing.T) {
+	var earlier = errors.New("earlier publish failed")
+	var publisher = &heldPublisher{}
+	var ctx = createHeldPublisherContext(t, publisher, &MockEventLogger{})
+	assertAny(nil, ctx.Track("goal1", nil), t)
+	// Simulates the gap in flush's callback between requeueEvents, which put
+	// the earlier batch back (here, goal1 still queued), and removeInflight:
+	// its future is still in flight when the close takes its snapshot.
+	var st = ctx.state()
+	var earlierSettled, settleEarlier = future.New()
+	st.addInflight(earlierSettled)
+
+	var closing = make(chan error, 1)
+	go func() { closing <- ctx.CloseWithError() }()
+	if !publisher.awaitCall(t, 0, 5*time.Second) {
+		t.Fatal("the close did not publish")
+	}
+	publisher.settle(t, 0, nil)
+	st.removeInflight(earlierSettled)
+	settleEarlier(nil, earlier)
+	select {
+	case err := <-closing:
+		assertAny(nil, err, t)
+	case <-time.After(5 * time.Second):
+		t.Fatal("CloseWithError did not return")
+	}
+	assertAny(true, ctx.IsClosed(), t)
+	assertAny(int32(0), ctx.GetPendingCount(), t)
+}

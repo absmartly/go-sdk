@@ -2799,8 +2799,11 @@ func (c *Context) closeAttempt() (*future.Future, *future.Future) {
 		if len(waitFor) > 0 {
 			c.EventLock_.Unlock()
 			var remaining = int32(len(waitFor))
+			// A failed publish records its error when it puts its batch back,
+			// once the close has taken the queue; one that put it back before
+			// is resent by the close and is not the close's failure, even if
+			// it settles later.
 			var settled = func(value future.Value, err error) {
-				recordFailure(err)
 				if atomic.AddInt32(&remaining, -1) == 0 {
 					settle(false)
 				}
