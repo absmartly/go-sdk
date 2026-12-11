@@ -953,6 +953,10 @@ type tracked struct {
 	// of the pair of lists, maps or pointers it was found in, -1 for none.
 	strict bool
 	up     int
+	// deep is set on a pair the in-place comparison found nested deeper
+	// than jsonDepth: the values it holds are too, so they are not tried in
+	// place again until jsonDepth levels further down.
+	deep int
 }
 
 // record is a pair of lists, maps or pointers the tracked path compares,
@@ -998,6 +1002,8 @@ type tracker struct {
 	limit        int
 	steps        int
 	orderedSteps int
+	// inPlace counts the pairs tried in place (read by tests).
+	inPlace int
 }
 
 func (t *tracker) run(lhs reflect.Value, rhs reflect.Value, strict bool) bool {
@@ -1323,7 +1329,7 @@ func (t *tracker) step(p tracked) bool {
 		if lhs.Kind() == reflect.Slice && rhs.Kind() == reflect.Slice {
 			if l, ok := lhs.Interface().([]interface{}); ok {
 				if r, ok := rhs.Interface().([]interface{}); ok {
-					return t.pushElements(l, r, lid, rid, at)
+					return t.pushElements(l, r, lid, rid, at, p.deep-1)
 				}
 			}
 		}
@@ -1352,16 +1358,20 @@ func (t *tracker) step(p tracked) bool {
 		// A small decoded-JSON value of an object is compared in place, as
 		// pushElements does for list elements; any other value takes a step
 		// at once, without the direct retry, so maps of cycles cost no more.
-		if lv.Kind() == reflect.Interface && rv.Kind() == reflect.Interface && lv.CanInterface() && rv.CanInterface() {
+		var deep = p.deep - 1
+		if deep < 0 && lv.Kind() == reflect.Interface && rv.Kind() == reflect.Interface && lv.CanInterface() && rv.CanInterface() {
+			t.inPlace++
 			var budget = leafListLength
 			if equal := jsonEquals(lv.Interface(), rv.Interface(), &budget, 0); budget >= 0 {
 				if !equal {
 					return false
 				}
 				continue
+			} else if budget == jsonTooDeep {
+				deep = jsonDepth
 			}
 		}
-		var next = tracked{lhs: lv, rhs: rv, lhsParent: lid, rhsParent: rid, inMap: true, up: at}
+		var next = tracked{lhs: lv, rhs: rv, lhsParent: lid, rhsParent: rid, inMap: true, up: at, deep: deep}
 		if k := iter.Key(); k.CanInterface() {
 			next.key, next.keyValid = k.Interface(), true
 		}
@@ -1373,17 +1383,25 @@ func (t *tracker) step(p tracked) bool {
 // pushElements is step's loop over two lists of the type audience values
 // decode to: an element pair that holds no other values is compared at
 // once, as directEquals does, and only the others are pushed.
-func (t *tracker) pushElements(lhs []interface{}, rhs []interface{}, lid int, rid int, at int) bool {
+func (t *tracker) pushElements(lhs []interface{}, rhs []interface{}, lid int, rid int, at int, deep int) bool {
 	for i := len(lhs) - 1; i >= 0; i-- {
 		var le, re = lhs[i], rhs[i]
-		if equal, ok := leafEquals(le, re); ok {
-			if !equal {
-				return false
+		var elementDeep = deep
+		if deep < 0 {
+			t.inPlace++
+			var equal, ok, tooDeep = leafCompare(le, re)
+			if ok {
+				if !equal {
+					return false
+				}
+				continue
 			}
-			continue
+			if tooDeep {
+				elementDeep = jsonDepth
+			}
 		}
 		t.stack = append(t.stack, tracked{lhs: reflect.ValueOf(lhs).Index(i), rhs: reflect.ValueOf(rhs).Index(i),
-			lhsParent: lid, rhsParent: rid, index: i, up: at})
+			lhsParent: lid, rhsParent: rid, index: i, up: at, deep: elementDeep})
 	}
 	return true
 }
@@ -1406,21 +1424,28 @@ func leaf(v interface{}) bool {
 // them costs no memory per element. ok is false when the elements need a
 // step.
 func leafEquals(lhs interface{}, rhs interface{}) (equal bool, ok bool) {
+	equal, ok, _ = leafCompare(lhs, rhs)
+	return equal, ok
+}
+
+// leafCompare is leafEquals, also reporting when the pair is nested deeper
+// than jsonDepth.
+func leafCompare(lhs interface{}, rhs interface{}) (equal bool, ok bool, tooDeep bool) {
 	var budget = leafListLength
 	if equal = jsonEquals(lhs, rhs, &budget, 0); budget >= 0 {
-		return equal, true
+		return equal, true, false
 	}
 	if budget == jsonTooDeep {
 		// A deep value, such as a long chain of lists, takes a step at once:
 		// trying it in place at every level would cost each level again.
-		return false, false
+		return false, false, true
 	}
 	// Any other small pair, such as a pointer to a short list, is compared
 	// as directEquals does within directInline steps; a cycle or a larger
 	// value takes a step.
 	budget = directInline
 	equal = directEquals(reflect.ValueOf(lhs), reflect.ValueOf(rhs), &budget, 0)
-	return equal, budget >= 0
+	return equal, budget >= 0, false
 }
 
 // directInline is the most steps leafEquals spends on a pair of other values

@@ -434,3 +434,23 @@ func TestMembershipStructRingsWithMixedKeyMapsAreBounded(t *testing.T) {
 		})
 	}
 }
+
+// A difference in one small value of an object too large to compare in
+// place is found by the in-place check of that value, on the tracked path,
+// in both orders.
+func TestCompareOneDifferentValueOfALargeObject(t *testing.T) {
+	var object = func(v float64) map[string]interface{} {
+		var m = make(map[string]interface{}, 100)
+		for k := 0; k < 100; k++ {
+			m[strconv.Itoa(k)] = map[string]interface{}{"v": 0.0}
+		}
+		m["50"] = map[string]interface{}{"v": v}
+		return m
+	}
+	var evaluator = eval.Evaluator{}
+	var lhs = []interface{}{deepChain(directDepthPlus), object(1)}
+	var rhs = []interface{}{deepChain(directDepthPlus), object(2)}
+	assert(nil, evaluator.Compare(reflect.ValueOf(lhs), reflect.ValueOf(rhs)), t)
+	assert(nil, evaluator.Compare(reflect.ValueOf(rhs), reflect.ValueOf(lhs)), t)
+	assert(0, evaluator.Compare(reflect.ValueOf(lhs), reflect.ValueOf([]interface{}{deepChain(directDepthPlus), object(1)})), t)
+}

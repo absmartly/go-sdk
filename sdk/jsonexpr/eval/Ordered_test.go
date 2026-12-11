@@ -140,3 +140,30 @@ func TestInPlaceGivesUpAtOnceOnDeepValues(t *testing.T) {
 		t.Errorf("jsonDepth %d: decoded values of up to 24 levels must stay in place, and deep chains must not cost each level many steps", jsonDepth)
 	}
 }
+
+// Below a pair the in-place comparison found too deep, the next jsonDepth
+// levels are not tried in place again: a deep chain of objects or lists
+// is tried in place once every jsonDepth levels, not at every level.
+func TestDeepChainsAreTriedInPlaceOncePerJSONDepth(t *testing.T) {
+	for _, kind := range []string{"lists", "objects"} {
+		var mk = func(n int) interface{} {
+			var v interface{} = "x"
+			for i := 0; i < n; i++ {
+				if kind == "lists" {
+					v = []interface{}{v}
+				} else {
+					v = map[string]interface{}{"k": v}
+				}
+			}
+			return v
+		}
+		const n = 20000
+		var tr tracker
+		if !tr.run(reflect.ValueOf([]interface{}{mk(n)}), reflect.ValueOf([]interface{}{mk(n)}), false) {
+			t.Fatalf("%s: equal chains compared unequal", kind)
+		}
+		if tr.inPlace > n/8 {
+			t.Errorf("%s: a chain of %d was tried in place %d times, want once per %d levels", kind, n, tr.inPlace, jsonDepth)
+		}
+	}
+}
