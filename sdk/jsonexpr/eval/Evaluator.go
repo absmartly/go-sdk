@@ -1348,7 +1348,20 @@ func (t *tracker) step(p tracked) bool {
 		if !ok {
 			return false
 		}
-		var next = tracked{lhs: iter.Value(), rhs: rv, lhsParent: lid, rhsParent: rid, inMap: true, up: at}
+		var lv = iter.Value()
+		// A small decoded-JSON value of an object is compared in place, as
+		// pushElements does for list elements; any other value takes a step
+		// at once, without the direct retry, so maps of cycles cost no more.
+		if lv.Kind() == reflect.Interface && rv.Kind() == reflect.Interface && lv.CanInterface() && rv.CanInterface() {
+			var budget = leafListLength
+			if equal := jsonEquals(lv.Interface(), rv.Interface(), &budget, 0); budget >= 0 {
+				if !equal {
+					return false
+				}
+				continue
+			}
+		}
+		var next = tracked{lhs: lv, rhs: rv, lhsParent: lid, rhsParent: rid, inMap: true, up: at}
 		if k := iter.Key(); k.CanInterface() {
 			next.key, next.keyValid = k.Interface(), true
 		}
@@ -1469,7 +1482,7 @@ func jsonEquals(lhs interface{}, rhs interface{}, budget *int, depth int) bool {
 // jsonDepth the deepest nesting; jsonTooDeep marks a value past it.
 const (
 	leafListLength = 64
-	jsonDepth      = 8
+	jsonDepth      = 32
 	jsonTooDeep    = -2
 )
 

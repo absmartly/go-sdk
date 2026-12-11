@@ -136,7 +136,7 @@ func TestInPlaceGivesUpAtOnceOnDeepValues(t *testing.T) {
 			t.Errorf("%s %d levels deep, past jsonDepth, were compared in place", name, jsonDepth+1)
 		}
 	}
-	if jsonDepth < 6 || jsonDepth > 12 {
-		t.Errorf("jsonDepth %d: decoded objects of up to 6 levels must stay in place, and deep chains must not cost each level many steps", jsonDepth)
+	if jsonDepth < 24 || jsonDepth > 48 {
+		t.Errorf("jsonDepth %d: decoded values of up to 24 levels must stay in place, and deep chains must not cost each level many steps", jsonDepth)
 	}
 }

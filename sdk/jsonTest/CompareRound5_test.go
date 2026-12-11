@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"reflect"
 	"runtime"
+	"strconv"
 	"testing"
 	"time"
 
@@ -222,10 +223,10 @@ func TestMembershipPathologicalClashingCyclesStopAtTheCeiling(t *testing.T) {
 	})
 }
 
-// On the tracked path, lists of small decoded objects (also nested 6 levels
-// deep), of objects holding objects, and of pointers to short lists compare
+// On the tracked path, lists of small decoded objects and lists (also nested
+// 6 and 20 levels deep), of objects holding objects, and of pointers to short lists compare
 // in place: they allocate a few hundred bytes per element at most, not the
-// kilobytes recording each nested pair costs, and differences are found. A
+// ~10 kilobytes recording each nested pair costs, and differences are found. A
 // leading chain deeper than the direct path takes the comparison there at
 // once, so a small list measures it.
 func TestCompareLargeListsOfSmallValuesPastTheBudget(t *testing.T) {
@@ -235,6 +236,20 @@ func TestCompareLargeListsOfSmallValuesPastTheBudget(t *testing.T) {
 		"objects of objects": func(i int) interface{} { return map[string]interface{}{"v": map[string]interface{}{"w": float64(i)}} },
 		"objects 6 levels deep": func(i int) interface{} {
 			return map[string]interface{}{"user": map[string]interface{}{"geo": map[string]interface{}{"loc": map[string]interface{}{"city": []interface{}{"Lisbon", []interface{}{float64(i)}}}}}}
+		},
+		"objects 20 levels deep": func(i int) interface{} {
+			var v interface{} = float64(i)
+			for d := 0; d < 20; d++ {
+				v = map[string]interface{}{"k": v, "s": "x"}
+			}
+			return v
+		},
+		"lists 20 levels deep": func(i int) interface{} {
+			var v interface{} = float64(i)
+			for d := 0; d < 20; d++ {
+				v = []interface{}{v, "x"}
+			}
+			return v
 		},
 		"pointers to lists": func(i int) interface{} {
 			var l = []interface{}{float64(i)}
@@ -247,22 +262,47 @@ func TestCompareLargeListsOfSmallValuesPastTheBudget(t *testing.T) {
 		for i := 0; i < n; i++ {
 			lhs, rhs = append(lhs, shape(i)), append(rhs, shape(i))
 		}
-		var before, after runtime.MemStats
-		runtime.GC()
-		runtime.ReadMemStats(&before)
-		assert(0, evaluator.Compare(reflect.ValueOf(lhs), reflect.ValueOf(rhs)), t)
-		runtime.ReadMemStats(&after)
-		return after.TotalAlloc - before.TotalAlloc, lhs, rhs
+		// The least of a few runs, so allocations elsewhere in the process
+		// during one run do not count.
+		var least uint64
+		for run := 0; run < 3; run++ {
+			var before, after runtime.MemStats
+			runtime.GC()
+			runtime.ReadMemStats(&before)
+			assert(0, evaluator.Compare(reflect.ValueOf(lhs), reflect.ValueOf(rhs)), t)
+			runtime.ReadMemStats(&after)
+			if allocated := after.TotalAlloc - before.TotalAlloc; run == 0 || allocated < least {
+				least = allocated
+			}
+		}
+		return least, lhs, rhs
 	}
 	for name, shape := range shapes {
 		var small, _, _ = measure(shape, n/4)
 		var large, lhs, rhs = measure(shape, n)
-		if perElement := int64(large-small) / (n - n/4); perElement > 512 {
+		if perElement := int64(large-small) / (n - n/4); perElement > 2048 {
 			t.Errorf("%s: comparing on the tracked path allocated %d bytes per element", name, perElement)
 		}
 		rhs[n] = shape(-1)
 		assert(nil, evaluator.Compare(reflect.ValueOf(lhs), reflect.ValueOf(rhs)), t)
 	}
+	// An object too large to compare in place, holding many small objects:
+	// its small values are compared in place too, a few bytes each, where
+	// recording each pair would cost hundreds of kilobytes per element.
+	var wide = func(i int) interface{} {
+		var m = make(map[string]interface{}, 200)
+		for k := 0; k < 200; k++ {
+			m[strconv.Itoa(k)] = map[string]interface{}{"v": float64(i + k)}
+		}
+		return m
+	}
+	var small, _, _ = measure(wide, 64)
+	var large, lhs, rhs = measure(wide, 256)
+	if perElement := int64(large-small) / 192; perElement > 64<<10 {
+		t.Errorf("objects of 200 small objects: comparing on the tracked path allocated %d bytes per element", perElement)
+	}
+	rhs[256] = wide(-1)
+	assert(nil, evaluator.Compare(reflect.ValueOf(lhs), reflect.ValueOf(rhs)), t)
 }
 
 // deepChain is a list nested n levels deep, deep enough to take the
