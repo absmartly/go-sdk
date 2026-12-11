@@ -71,3 +71,35 @@ func TestOrderedComparisonsStopAtTheSessionCeiling(t *testing.T) {
 		t.Errorf("60 clashing candidates spent %d ordered pairs, want the ceiling %d", s.orderedSpent, orderedCeiling)
 	}
 }
+
+// The bounds keep their documented values, which the CHANGELOG states.
+func TestOrderedBoundsAreTheDocumentedOnes(t *testing.T) {
+	if orderedFactor != 4 || orderedFloor != 4096 || orderedCeiling != 524288 {
+		t.Errorf("ordered bounds %d, %d, %d, want 4, 4096, 524288 as documented", orderedFactor, orderedFloor, orderedCeiling)
+	}
+}
+
+// A difference only the ordered walk finds is kept for the session: short
+// clashing cycles pass the first walk, which joins their maps, and the
+// ordered walk settles them unequal within its bound.
+func TestOrderedWalkKeepsItsDifference(t *testing.T) {
+	var lhs = reflect.ValueOf([]interface{}{orderedCycle(30, func(i int) bool { return i == 0 })})
+	var rhs = reflect.ValueOf([]interface{}{orderedCycle(31, func(i int) bool { return i != 1 })})
+	var s = session{budget: sessionBudget}
+	var tr tracker
+	if !tr.run(lhs, rhs, false) || !tr.asymmetric {
+		t.Fatal("the first walk did not defer to the ordered one")
+	}
+	if len(tr.unequal) != 0 {
+		t.Fatal("the first walk found a difference")
+	}
+	if tr.orientedEquals(lhs, rhs, &s) {
+		t.Fatal("clashing cycles compared equal")
+	}
+	if tr.orderedSteps >= orderedFactor*tr.steps+orderedFloor {
+		t.Fatal("the ordered walk stopped at its bound instead of finding the difference")
+	}
+	if len(tr.unequal) == 0 {
+		t.Error("the ordered walk's difference was not kept for the session")
+	}
+}

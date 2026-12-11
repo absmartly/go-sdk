@@ -386,10 +386,11 @@ func trackedEquals(lhs reflect.Value, rhs reflect.Value, strict bool, s *session
 // values are compared again pair by pair, in order: an acyclic value costs
 // no more than v1.4.0's own walk. When either value holds a cycle anywhere,
 // that walk does not join pairs, so two cycles of coprime lengths p and q
-// take about p*q pairs. It stops after orderedFactor times the pairs of the
-// first walk, plus orderedFloor, and the values are then unequal: a cycle of
-// more than about 60 values against one of a different length can compare
-// unequal. v1.4.0 never found a cyclic value equal (it either found a
+// take about p*q pairs, and m shared parts referenced m*m times take m*m
+// walks of each. It stops after orderedFactor times the pairs of the first
+// walk, plus orderedFloor, and the values are then unequal: cycles of more
+// than about 60 values against ones of a different length, or many repeated
+// references to shared parts, can then compare unequal. v1.4.0 never found a cyclic value equal (it either found a
 // difference or overflowed the stack). Each comparison has its own bound,
 // so earlier candidates of an in operator do not use up a later one's
 // below orderedCeiling, a ceiling on these pairs across the whole session:
@@ -1037,13 +1038,26 @@ func (t *tracker) fail() {
 	}
 }
 
-// enter records a pair of lists, maps or pointers found in the pair up, and
-// reports false when the session already found it unequal.
-func (t *tracker) enter(lhs identity, rhs identity, up int) (int, bool) {
+// knownUnequal reports whether the session already found a pair of lists,
+// maps or pointers found in the pair up unequal; fail then marks the pairs
+// it was found in.
+func (t *tracker) knownUnequal(lhs identity, rhs identity, up int) bool {
+	if lhs.global() && rhs.global() && t.unequal[[2]identity{lhs, rhs}] {
+		t.failAt = up
+		return true
+	}
+	return false
+}
+
+// enter records a pair of lists, maps or pointers found in the pair up, not
+// joined before, so a difference found inside it marks it unequal. A pair
+// already joined is not recorded: its record would never be used, and
+// values with many shared parts would record each reference.
+func (t *tracker) enter(lhs identity, rhs identity, up int) int {
 	t.records = append(t.records, record{lhs, rhs, up})
 	var at = len(t.records) - 1
 	t.failAt = at
-	return at, !(lhs.global() && rhs.global() && t.unequal[[2]identity{lhs, rhs}])
+	return at
 }
 
 // inline compares two list elements that hold no other values, after at
@@ -1198,14 +1212,13 @@ func addressable(v reflect.Value) reflect.Value {
 func (t *tracker) strictEnter(lhs reflect.Value, rhs reflect.Value, length int, up int) (at int, fresh bool) {
 	var lkey = identity{space: spaceStrict, address: lhs.Pointer(), typ: lhs.Type(), length: length}
 	var rkey = identity{space: spaceStrict, address: rhs.Pointer(), typ: rhs.Type(), length: length}
-	var ok bool
-	if at, ok = t.enter(lkey, rkey, up); !ok {
-		return at, false
+	if t.knownUnequal(lkey, rkey, up) {
+		return -1, false
 	}
 	if t.joined(t.strictID(lkey), t.strictID(rkey)) {
 		return -2, false
 	}
-	return at, true
+	return t.enter(lkey, rkey, up), true
 }
 
 // readable is v, readable with Interface also when it was reached through an
@@ -1240,14 +1253,13 @@ func boxWord(box reflect.Value) unsafe.Pointer {
 func (t *tracker) boxEnter(lhs uintptr, rhs uintptr, typ reflect.Type, up int) (at int, fresh bool) {
 	var lkey = identity{space: spaceBox, address: lhs, typ: typ, length: -2}
 	var rkey = identity{space: spaceBox, address: rhs, typ: typ, length: -2}
-	var ok bool
-	if at, ok = t.enter(lkey, rkey, up); !ok {
-		return at, false
+	if t.knownUnequal(lkey, rkey, up) {
+		return -1, false
 	}
 	if t.joined(t.strictID(lkey), t.strictID(rkey)) {
 		return -2, false
 	}
-	return at, true
+	return t.enter(lkey, rkey, up), true
 }
 
 func (t *tracker) strictID(key identity) int {
@@ -1293,13 +1305,13 @@ func (t *tracker) step(p tracked) bool {
 		t.children[p.lhsParent] = append(t.children[p.lhsParent], lid)
 		t.children[p.rhsParent] = append(t.children[p.rhsParent], rid)
 	}
-	var at, fresh = t.enter(lkey, rkey, p.up)
-	if !fresh {
+	if t.knownUnequal(lkey, rkey, p.up) {
 		return false
 	}
 	if t.joined(lid, rid) {
 		return true
 	}
+	var at = t.enter(lkey, rkey, p.up)
 	if kind == pairList {
 		if lhs.Kind() == reflect.Slice && rhs.Kind() == reflect.Slice {
 			if l, ok := lhs.Interface().([]interface{}); ok {
@@ -1366,33 +1378,77 @@ func leaf(v interface{}) bool {
 	return false
 }
 
-// leafEquals compares two audience list elements in place when each is a
-// leaf, or a list of up to leafListLength leaves: such a list cannot be part
-// of a cycle or share parts that matter, so it needs no identity. ok is
-// false when the elements need a step.
+// leafEquals compares two elements of lists of the type audience values
+// decode to in place when they are small: values JSON decodes to with at
+// most leafListLength values between them, or other values directEquals
+// settles within directInline steps. A small pair cannot be part of a cycle
+// or share parts that matter, so it needs no identity, and a long list of
+// them costs no memory per element. ok is false when the elements need a
+// step.
 func leafEquals(lhs interface{}, rhs interface{}) (equal bool, ok bool) {
-	if leaf(lhs) && leaf(rhs) {
-		var budget = 2
-		return directEquals(reflect.ValueOf(lhs), reflect.ValueOf(rhs), &budget, 0), true
+	var budget = leafListLength
+	if equal = jsonEquals(lhs, rhs, &budget); budget >= 0 {
+		return equal, true
 	}
-	var l, lok = lhs.([]interface{})
-	var r, rok = rhs.([]interface{})
-	if !lok || !rok || len(l) > leafListLength {
-		return false, false
-	}
-	if len(l) != len(r) {
-		return false, true
-	}
-	for i := range l {
-		if !leaf(l[i]) || !leaf(r[i]) {
-			return false, false
-		}
-	}
-	var budget = 2*len(l) + 2
-	return directEqualsElements(l, r, &budget, 0), true
+	// Any other small pair, such as a pointer to a short list, is compared
+	// as directEquals does within directInline steps; a cycle or a larger
+	// value takes a step.
+	budget = directInline
+	equal = directEquals(reflect.ValueOf(lhs), reflect.ValueOf(rhs), &budget, 0)
+	return equal, budget >= 0
 }
 
-// leafListLength is the longest list of leaves leafEquals compares in place.
+// directInline is the most steps leafEquals spends on a pair of other values
+// before it takes a step.
+const directInline = 16
+
+// jsonEquals is directEquals on values JSON decodes to, one step of the
+// budget per value; it sets the budget below zero, and its result is then
+// meaningless, on any other value or when the budget runs out.
+func jsonEquals(lhs interface{}, rhs interface{}, budget *int) bool {
+	if *budget--; *budget < 0 {
+		return false
+	}
+	if leaf(lhs) && leaf(rhs) {
+		var steps = 2
+		return directEquals(reflect.ValueOf(lhs), reflect.ValueOf(rhs), &steps, 0)
+	}
+	switch l := lhs.(type) {
+	case []interface{}:
+		var r, ok = rhs.([]interface{})
+		if !ok || len(l) != len(r) {
+			*budget = -1
+			return false
+		}
+		for i := range l {
+			if !jsonEquals(l[i], r[i], budget) {
+				return false
+			}
+		}
+		return true
+	case map[string]interface{}:
+		var r, ok = rhs.(map[string]interface{})
+		if !ok || len(l) != len(r) {
+			*budget = -1
+			return false
+		}
+		for k, lv := range l {
+			var rv, found = r[k]
+			if !found {
+				*budget = -1
+				return false
+			}
+			if !jsonEquals(lv, rv, budget) {
+				return false
+			}
+		}
+		return true
+	}
+	*budget = -1
+	return false
+}
+
+// leafListLength is the most values leafEquals compares in place.
 const leafListLength = 64
 
 // node is the identity of the list or map v, reached from source; box is

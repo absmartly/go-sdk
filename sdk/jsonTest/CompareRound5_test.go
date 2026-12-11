@@ -3,6 +3,7 @@ package jsonTest
 import (
 	"fmt"
 	"reflect"
+	"runtime"
 	"testing"
 	"time"
 
@@ -219,4 +220,37 @@ func TestMembershipPathologicalClashingCyclesStopAtTheCeiling(t *testing.T) {
 	withinBound(t, "in", 10*time.Second, func() {
 		assert(false, jsonexpr.EvaluateBooleanExpr(membershipExpr("in"), map[string]interface{}{"h": haystack, "n": needle}), t)
 	})
+}
+
+// Past the direct path's budget, lists of small decoded objects, of objects
+// holding objects, and of pointers to short lists compare in place: a
+// million of them allocate a small fraction of the gigabytes recording each
+// pair costs, and differences are found.
+func TestCompareLargeListsOfSmallValuesPastTheBudget(t *testing.T) {
+	const n = 1 << 20
+	var shapes = map[string]func(i int) interface{}{
+		"objects":            func(i int) interface{} { return map[string]interface{}{"v": float64(i), "w": []interface{}{1.0, "x"}} },
+		"objects of objects": func(i int) interface{} { return map[string]interface{}{"v": map[string]interface{}{"w": float64(i)}} },
+		"pointers to lists": func(i int) interface{} {
+			var l = []interface{}{float64(i)}
+			return &l
+		},
+	}
+	var evaluator = eval.Evaluator{}
+	for name, shape := range shapes {
+		var lhs, rhs = make([]interface{}, n), make([]interface{}, n)
+		for i := range lhs {
+			lhs[i], rhs[i] = shape(i), shape(i)
+		}
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		assert(0, evaluator.Compare(reflect.ValueOf(lhs), reflect.ValueOf(rhs)), t)
+		runtime.ReadMemStats(&after)
+		if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 256<<20 {
+			t.Errorf("comparing two lists of %d %s allocated %d bytes", n, name, allocated)
+		}
+		rhs[n-1] = shape(-1)
+		assert(nil, evaluator.Compare(reflect.ValueOf(lhs), reflect.ValueOf(rhs)), t)
+	}
 }

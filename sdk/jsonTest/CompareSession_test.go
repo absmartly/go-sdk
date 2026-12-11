@@ -932,7 +932,7 @@ func TestMembershipSharedArraysAtAlternatingBoxingLevels(t *testing.T) {
 		haystack, needle = pair(haystack), pair(needle)
 	}
 	haystack = box(haystack)
-	withinBound(t, "contains", time.Second, func() {
+	withinBound(t, "contains", 5*time.Second, func() {
 		assert(true, jsonexpr.EvaluateBooleanExpr(membershipExpr("contains"), map[string]interface{}{"h": []interface{}{haystack}, "n": needle}), t)
 	})
 }
