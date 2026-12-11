@@ -162,8 +162,10 @@ func TestDeepChainsAreTriedInPlaceOncePerJSONDepth(t *testing.T) {
 		if !tr.run(reflect.ValueOf([]interface{}{mk(n)}), reflect.ValueOf([]interface{}{mk(n)}), false) {
 			t.Fatalf("%s: equal chains compared unequal", kind)
 		}
-		if tr.inPlace > n/8 {
-			t.Errorf("%s: a chain of %d was tried in place %d times, want once per %d levels", kind, n, tr.inPlace, jsonDepth)
+		// A try finds the chain too deep jsonDepth+1 levels down, and then
+		// jsonDepth levels are skipped: one try per jsonDepth+1 levels.
+		if want := n / (jsonDepth + 1); tr.inPlace < want-2 || tr.inPlace > want+2 {
+			t.Errorf("%s: a chain of %d was tried in place %d times, want about %d", kind, n, tr.inPlace, want)
 		}
 	}
 }

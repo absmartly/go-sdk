@@ -954,8 +954,9 @@ type tracked struct {
 	strict bool
 	up     int
 	// deep is set on a pair the in-place comparison found nested deeper
-	// than jsonDepth: the values it holds are too, so they are not tried in
-	// place again until jsonDepth levels further down.
+	// than jsonDepth. A list or object of one value passes it on, less one,
+	// so a chain is tried in place once every jsonDepth levels; one of
+	// several values does not, as only some of them may be deep.
 	deep int
 }
 
@@ -1329,7 +1330,7 @@ func (t *tracker) step(p tracked) bool {
 		if lhs.Kind() == reflect.Slice && rhs.Kind() == reflect.Slice {
 			if l, ok := lhs.Interface().([]interface{}); ok {
 				if r, ok := rhs.Interface().([]interface{}); ok {
-					return t.pushElements(l, r, lid, rid, at, p.deep-1)
+					return t.pushElements(l, r, lid, rid, at, chainDeep(p.deep, len(l)))
 				}
 			}
 		}
@@ -1358,7 +1359,7 @@ func (t *tracker) step(p tracked) bool {
 		// A small decoded-JSON value of an object is compared in place, as
 		// pushElements does for list elements; any other value takes a step
 		// at once, without the direct retry, so maps of cycles cost no more.
-		var deep = p.deep - 1
+		var deep = chainDeep(p.deep, lhs.Len())
 		if deep < 0 && lv.Kind() == reflect.Interface && rv.Kind() == reflect.Interface && lv.CanInterface() && rv.CanInterface() {
 			t.inPlace++
 			var budget = leafListLength
@@ -1404,6 +1405,15 @@ func (t *tracker) pushElements(lhs []interface{}, rhs []interface{}, lid int, ri
 			lhsParent: lid, rhsParent: rid, index: i, up: at, deep: elementDeep})
 	}
 	return true
+}
+
+// chainDeep is the deep of the values of a list or object of n values held
+// by a pair whose deep is deep.
+func chainDeep(deep int, n int) int {
+	if n != 1 {
+		return -1
+	}
+	return deep - 1
 }
 
 // leaf reports whether v, an element of an audience list, holds no other

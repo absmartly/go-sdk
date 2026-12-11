@@ -454,3 +454,64 @@ func TestCompareOneDifferentValueOfALargeObject(t *testing.T) {
 	assert(nil, evaluator.Compare(reflect.ValueOf(rhs), reflect.ValueOf(lhs)), t)
 	assert(0, evaluator.Compare(reflect.ValueOf(lhs), reflect.ValueOf([]interface{}{deepChain(directDepthPlus), object(1)})), t)
 }
+
+// One path deeper than the in-place limit does not stop the small values
+// beside it from being compared in place: a list of small objects next to
+// a deep chain, and a list of chains just under the limit, allocate a few
+// hundred bytes per element at most on the tracked path.
+func TestCompareSmallValuesBesideADeepOneStayInPlace(t *testing.T) {
+	var chain = func(d int, leaf interface{}) interface{} {
+		var v = leaf
+		for i := 0; i < d; i++ {
+			v = []interface{}{v}
+		}
+		return v
+	}
+	var small = func(i int) interface{} { return map[string]interface{}{"a": float64(i), "b": "x"} }
+	var shapes = map[string]func(n int) interface{}{
+		"a list of small objects beside a deep chain": func(n int) interface{} {
+			var l = make([]interface{}, n)
+			for i := range l {
+				l[i] = small(i)
+			}
+			return []interface{}{chain(40, "x"), l}
+		},
+		"an object holding a deep chain and a list of small objects": func(n int) interface{} {
+			var l = make([]interface{}, n)
+			for i := range l {
+				l[i] = small(i)
+			}
+			return map[string]interface{}{"a": chain(40, "x"), "b": l}
+		},
+		"a list of chains 31 deep": func(n int) interface{} {
+			var l = make([]interface{}, n)
+			for i := range l {
+				l[i] = chain(31, small(i))
+			}
+			return l
+		},
+	}
+	var evaluator = eval.Evaluator{}
+	var measure = func(shape func(int) interface{}, n int) uint64 {
+		var lhs = []interface{}{deepChain(directDepthPlus), shape(n)}
+		var rhs = []interface{}{deepChain(directDepthPlus), shape(n)}
+		var least uint64
+		for run := 0; run < 3; run++ {
+			var before, after runtime.MemStats
+			runtime.GC()
+			runtime.ReadMemStats(&before)
+			assert(0, evaluator.Compare(reflect.ValueOf(lhs), reflect.ValueOf(rhs)), t)
+			runtime.ReadMemStats(&after)
+			if allocated := after.TotalAlloc - before.TotalAlloc; run == 0 || allocated < least {
+				least = allocated
+			}
+		}
+		return least
+	}
+	for name, shape := range shapes {
+		const n = 4096
+		if perElement := int64(measure(shape, n)-measure(shape, n/4)) / (n - n/4); perElement > 2048 {
+			t.Errorf("%s: %d bytes per element on the tracked path", name, perElement)
+		}
+	}
+}
