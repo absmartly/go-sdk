@@ -106,28 +106,37 @@ func TestOrderedWalkKeepsItsDifference(t *testing.T) {
 
 // A deep chain is not tried in place at every level: one past jsonDepth
 // gives up at once, so the in-place check costs a bounded amount per
-// element and a chain of n lists costs O(n), not O(n*leafListLength).
+// element and a chain of n values costs O(n), not O(n*leafListLength).
+// Lists and objects up to jsonDepth levels are still compared in place.
 func TestInPlaceGivesUpAtOnceOnDeepValues(t *testing.T) {
-	var deep interface{} = "x"
-	for i := 0; i < 1000; i++ {
-		deep = []interface{}{deep}
+	var lists = func(n int) interface{} {
+		var v interface{} = "x"
+		for i := 0; i < n; i++ {
+			v = []interface{}{v}
+		}
+		return v
 	}
-	var budget = leafListLength
-	jsonEquals(deep, deep, &budget, 0)
-	if budget != jsonTooDeep {
-		t.Fatalf("a chain of 1000 lists left budget %d, want jsonTooDeep", budget)
+	var objects = func(n int) interface{} {
+		var v interface{} = "x"
+		for i := 0; i < n; i++ {
+			v = map[string]interface{}{"k": v}
+		}
+		return v
 	}
-	// Six levels fit the direct fallback's steps, but are past jsonDepth: the
-	// pair takes a step instead of a second in-place try.
-	var six interface{} = "x"
-	for i := 0; i < jsonDepth+2; i++ {
-		six = []interface{}{six}
+	for name, chain := range map[string]func(int) interface{}{"lists": lists, "objects": objects} {
+		var budget = leafListLength
+		jsonEquals(chain(1000), chain(1000), &budget, 0)
+		if budget != jsonTooDeep {
+			t.Errorf("a chain of 1000 %s left budget %d, want jsonTooDeep", name, budget)
+		}
+		if equal, ok := leafEquals(chain(jsonDepth), chain(jsonDepth)); !ok || !equal {
+			t.Errorf("%s %d levels deep: equal=%v ok=%v, want compared in place and equal", name, jsonDepth, equal, ok)
+		}
+		if _, ok := leafEquals(chain(jsonDepth+1), chain(jsonDepth+1)); ok {
+			t.Errorf("%s %d levels deep, past jsonDepth, were compared in place", name, jsonDepth+1)
+		}
 	}
-	if _, ok := leafEquals(six, six); ok {
-		t.Error("a list past jsonDepth was compared in place")
-	}
-	var shallow = []interface{}{[]interface{}{[]interface{}{1.0}}}
-	if equal, ok := leafEquals(shallow, []interface{}{[]interface{}{[]interface{}{1.0}}}); !ok || !equal {
-		t.Errorf("a 3-level list: equal=%v ok=%v, want compared in place and equal", equal, ok)
+	if jsonDepth < 6 || jsonDepth > 12 {
+		t.Errorf("jsonDepth %d: decoded objects of up to 6 levels must stay in place, and deep chains must not cost each level many steps", jsonDepth)
 	}
 }

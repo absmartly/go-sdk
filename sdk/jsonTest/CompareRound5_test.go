@@ -222,35 +222,45 @@ func TestMembershipPathologicalClashingCyclesStopAtTheCeiling(t *testing.T) {
 	})
 }
 
-// Past the direct path's budget, lists of small decoded objects, of objects
-// holding objects, and of pointers to short lists compare in place: a
-// million of them allocate a small fraction of the gigabytes recording each
-// pair costs, and differences are found.
+// On the tracked path, lists of small decoded objects (also nested 6 levels
+// deep), of objects holding objects, and of pointers to short lists compare
+// in place: they allocate a few hundred bytes per element at most, not the
+// kilobytes recording each nested pair costs, and differences are found. A
+// leading chain deeper than the direct path takes the comparison there at
+// once, so a small list measures it.
 func TestCompareLargeListsOfSmallValuesPastTheBudget(t *testing.T) {
-	const n = 1 << 20
+	const n = 1 << 13
 	var shapes = map[string]func(i int) interface{}{
 		"objects":            func(i int) interface{} { return map[string]interface{}{"v": float64(i), "w": []interface{}{1.0, "x"}} },
 		"objects of objects": func(i int) interface{} { return map[string]interface{}{"v": map[string]interface{}{"w": float64(i)}} },
+		"objects 6 levels deep": func(i int) interface{} {
+			return map[string]interface{}{"user": map[string]interface{}{"geo": map[string]interface{}{"loc": map[string]interface{}{"city": []interface{}{"Lisbon", []interface{}{float64(i)}}}}}}
+		},
 		"pointers to lists": func(i int) interface{} {
 			var l = []interface{}{float64(i)}
 			return &l
 		},
 	}
 	var evaluator = eval.Evaluator{}
-	for name, shape := range shapes {
-		var lhs, rhs = make([]interface{}, n), make([]interface{}, n)
-		for i := range lhs {
-			lhs[i], rhs[i] = shape(i), shape(i)
+	var measure = func(shape func(int) interface{}, n int) (uint64, []interface{}, []interface{}) {
+		var lhs, rhs = []interface{}{deepChain(directDepthPlus)}, []interface{}{deepChain(directDepthPlus)}
+		for i := 0; i < n; i++ {
+			lhs, rhs = append(lhs, shape(i)), append(rhs, shape(i))
 		}
 		var before, after runtime.MemStats
 		runtime.GC()
 		runtime.ReadMemStats(&before)
 		assert(0, evaluator.Compare(reflect.ValueOf(lhs), reflect.ValueOf(rhs)), t)
 		runtime.ReadMemStats(&after)
-		if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 256<<20 {
-			t.Errorf("comparing two lists of %d %s allocated %d bytes", n, name, allocated)
+		return after.TotalAlloc - before.TotalAlloc, lhs, rhs
+	}
+	for name, shape := range shapes {
+		var small, _, _ = measure(shape, n/4)
+		var large, lhs, rhs = measure(shape, n)
+		if perElement := int64(large-small) / (n - n/4); perElement > 512 {
+			t.Errorf("%s: comparing on the tracked path allocated %d bytes per element", name, perElement)
 		}
-		rhs[n-1] = shape(-1)
+		rhs[n] = shape(-1)
 		assert(nil, evaluator.Compare(reflect.ValueOf(lhs), reflect.ValueOf(rhs)), t)
 	}
 }

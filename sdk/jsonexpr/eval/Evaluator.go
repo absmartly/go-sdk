@@ -1469,7 +1469,7 @@ func jsonEquals(lhs interface{}, rhs interface{}, budget *int, depth int) bool {
 // jsonDepth the deepest nesting; jsonTooDeep marks a value past it.
 const (
 	leafListLength = 64
-	jsonDepth      = 4
+	jsonDepth      = 8
 	jsonTooDeep    = -2
 )
 
