@@ -366,6 +366,13 @@ func (s *session) strictEquals(lhs reflect.Value, rhs reflect.Value) bool {
 func trackedEquals(lhs reflect.Value, rhs reflect.Value, strict bool, s *session) bool {
 	var t = tracker{resolved: s.resolved, unequal: s.unequal}
 	var equal = t.run(lhs, rhs, strict)
+	if equal && (t.asymmetric || t.mixedInPlace) && t.mapsInPlace {
+		// orientedEquals checks the key types of the maps in each group of
+		// values found equal; a map compared in place is in none, so walk
+		// again giving every map an identity.
+		t = tracker{resolved: t.resolved, unequal: t.unequal, mapsTracked: true}
+		equal = t.run(lhs, rhs, strict)
+	}
 	if equal && t.asymmetric {
 		equal = t.orientedEquals(lhs, rhs, s)
 	}
@@ -384,14 +391,18 @@ func trackedEquals(lhs reflect.Value, rhs reflect.Value, strict bool, s *session
 // reached from the left value is assignable to each key type of a map
 // reached from the right one. That check is linear. When it fails, the
 // values are compared again pair by pair, in order: an acyclic value costs
-// no more than v1.4.0's own walk. When either value holds a cycle anywhere,
-// that walk does not join pairs, so two cycles of coprime lengths p and q
-// take about p*q pairs, and m shared parts referenced m*m times take m*m
-// walks of each. It stops after orderedFactor times the pairs of the first
+// no more than v1.4.0's own walk. That walk joins only identical pairs of
+// lists and maps, whose order decides a map's key direction; pairs compared
+// as reflect.DeepEqual does, structs and the pointers between them, need
+// identical types and are joined as in the first walk, so a cycle of
+// structs costs no more than there. When either value holds a cycle of
+// lists or maps, two such cycles of coprime lengths p and q take about p*q
+// pairs, so the walk stops after orderedFactor times the pairs of the first
 // walk, plus orderedFloor, and the values are then unequal: cycles of more
-// than about 60 values against ones of a different length, or many repeated
-// references to shared parts, can then compare unequal. v1.4.0 never found a cyclic value equal (it either found a
-// difference or overflowed the stack). Each comparison has its own bound,
+// than about 60 lists or maps against ones of a different length, or many
+// repeated references to shared lists or maps, can then compare unequal.
+// v1.4.0 never found a cyclic value equal (it either found a difference or
+// overflowed the stack). Each comparison has its own bound,
 // so earlier candidates of an in operator do not use up a later one's
 // below orderedCeiling, a ceiling on these pairs across the whole session:
 // about 80 clashing candidates holding cycles of 300 maps reach it, and
@@ -399,8 +410,6 @@ func trackedEquals(lhs reflect.Value, rhs reflect.Value, strict bool, s *session
 func (t *tracker) orientedEquals(lhs reflect.Value, rhs reflect.Value, s *session) bool {
 	var lreach, lcyclic = t.reach(t.roots[0])
 	var rreach, rcyclic = t.reach(t.roots[1])
-	lcyclic = lcyclic || t.cyclic
-	rcyclic = rcyclic || t.cyclic
 	type keyTypes struct{ lhs, rhs []reflect.Type }
 	var groups = map[int]*keyTypes{}
 	for id, key := range t.keyTypes {
@@ -983,9 +992,13 @@ type tracker struct {
 	ordered    bool
 	pairs      map[[2]int]bool
 	asymmetric bool
-	// cyclic is set when the strict walk revisits a pointer or boxed value;
-	// strictStep does not add its struct fields to the reach graph.
-	cyclic bool
+	// mapsInPlace is set when a pair of maps was compared in place, so has
+	// no identity and no recorded key type; mapsTracked stops that, for the
+	// walk trackedEquals makes again when orientedEquals needs every map.
+	mapsInPlace, mapsTracked bool
+	// mixedInPlace is set when a pair of maps compared in place had keys of
+	// different types: the walk is then asymmetric too.
+	mixedInPlace bool
 	// For orientedEquals: the identities of the two values compared, the
 	// lists and maps found inside each identity, and the key type of each
 	// non-empty map.
@@ -1232,8 +1245,7 @@ func (t *tracker) strictEnter(lhs reflect.Value, rhs reflect.Value, length int, 
 	if t.knownUnequal(lkey, rkey, up) {
 		return -1, false
 	}
-	if t.joined(t.strictID(lkey), t.strictID(rkey)) {
-		t.cyclic = true
+	if t.joinedStrict(t.strictID(lkey), t.strictID(rkey)) {
 		return -2, false
 	}
 	return t.enter(lkey, rkey, up), true
@@ -1274,8 +1286,7 @@ func (t *tracker) boxEnter(lhs uintptr, rhs uintptr, typ reflect.Type, up int) (
 	if t.knownUnequal(lkey, rkey, up) {
 		return -1, false
 	}
-	if t.joined(t.strictID(lkey), t.strictID(rkey)) {
-		t.cyclic = true
+	if t.joinedStrict(t.strictID(lkey), t.strictID(rkey)) {
 		return -2, false
 	}
 	return t.enter(lkey, rkey, up), true
@@ -1369,7 +1380,10 @@ func (t *tracker) step(p tracked) bool {
 		if deep < 0 && lv.Kind() == reflect.Interface && rv.Kind() == reflect.Interface && lv.CanInterface() && rv.CanInterface() {
 			t.inPlace++
 			var budget = leafListLength
-			if equal := jsonEquals(lv.Interface(), rv.Interface(), &budget); budget >= 0 {
+			var maps bool
+			var equal = jsonEqualsMaps(lv.Interface(), rv.Interface(), &budget, &maps)
+			if budget >= 0 && !(maps && t.mapsTracked) {
+				t.mapsInPlace = t.mapsInPlace || maps
 				if !equal {
 					return false
 				}
@@ -1405,8 +1419,14 @@ func (t *tracker) pushElements(lhs []interface{}, rhs []interface{}, lid int, ri
 		}
 		if deep < 0 {
 			t.inPlace++
-			var equal, ok = leafEquals(le, re)
+			var maps, mixed bool
+			var equal, ok = leafEqualsMaps(le, re, &maps, &mixed)
+			if ok && maps && t.mapsTracked {
+				ok = false
+			}
 			if ok {
+				t.mapsInPlace = t.mapsInPlace || maps
+				t.mixedInPlace = t.mixedInPlace || mixed
 				if !equal {
 					return false
 				}
@@ -1438,16 +1458,69 @@ func leaf(v interface{}) bool {
 // them costs no memory per element. ok is false when the elements need a
 // step.
 func leafEquals(lhs interface{}, rhs interface{}) (equal bool, ok bool) {
+	var maps, mixed bool
+	return leafEqualsMaps(lhs, rhs, &maps, &mixed)
+}
+
+// leafEqualsMaps is leafEquals, also setting maps when it compares two maps
+// in place, and mixed when their key types differ.
+func leafEqualsMaps(lhs interface{}, rhs interface{}, maps *bool, mixed *bool) (equal bool, ok bool) {
 	var budget = leafListLength
-	if equal = jsonEquals(lhs, rhs, &budget); budget >= 0 {
+	if equal = jsonEqualsMaps(lhs, rhs, &budget, maps); budget >= 0 {
 		return equal, true
 	}
 	// Any other small pair, such as a pointer to a short list or an object
 	// holding a typed list, is compared as directEquals does within
 	// directInline steps; a larger one takes a step.
 	budget = directInline
-	equal = directEquals(reflect.ValueOf(lhs), reflect.ValueOf(rhs), &budget, 0)
+	equal = directEqualsMaps(reflect.ValueOf(lhs), reflect.ValueOf(rhs), &budget, maps, mixed)
 	return equal, budget >= 0
+}
+
+// directEqualsMaps is directEquals, also setting maps when it meets a pair of
+// maps, and mixed when their key types differ. It
+// spends at most budget steps and sets the budget below zero when that is
+// not enough, as directEquals does.
+func directEqualsMaps(lhs reflect.Value, rhs reflect.Value, budget *int, maps *bool, mixed *bool) bool {
+	if *budget--; *budget < 0 {
+		return false
+	}
+	lhs, rhs = numberValue(directUnwrap(lhs, budget)), numberValue(directUnwrap(rhs, budget))
+	if *budget < 0 {
+		return false
+	}
+	switch {
+	case lhs.Kind() == reflect.Map && rhs.Kind() == reflect.Map:
+		*maps = true
+		if lhs.Type().Key() != rhs.Type().Key() {
+			*mixed = true
+		}
+		if lhs.Len() != rhs.Len() {
+			return false
+		}
+		var iter = lhs.MapRange()
+		for iter.Next() {
+			if !iter.Key().Type().AssignableTo(rhs.Type().Key()) {
+				return false
+			}
+			var rv = rhs.MapIndex(iter.Key())
+			if !rv.IsValid() || !directEqualsMaps(iter.Value(), rv, budget, maps, mixed) {
+				return false
+			}
+		}
+		return true
+	case (lhs.Kind() == reflect.Slice || lhs.Kind() == reflect.Array) && (rhs.Kind() == reflect.Slice || rhs.Kind() == reflect.Array):
+		if lhs.Len() != rhs.Len() {
+			return false
+		}
+		for i := 0; i < lhs.Len(); i++ {
+			if !directEqualsMaps(lhs.Index(i), rhs.Index(i), budget, maps, mixed) {
+				return false
+			}
+		}
+		return true
+	}
+	return directEquals(lhs, rhs, budget, 0)
 }
 
 // skip is inPlaceSkip(v), measured once per chain head in this comparison:
@@ -1606,6 +1679,13 @@ const directInline = 16
 // budget per value; it sets the budget below zero, and its result is then
 // meaningless, on any other value or when the budget runs out.
 func jsonEquals(lhs interface{}, rhs interface{}, budget *int) bool {
+	var maps bool
+	return jsonEqualsMaps(lhs, rhs, budget, &maps)
+}
+
+// jsonEqualsMaps is jsonEquals, also setting maps when it compares two
+// objects.
+func jsonEqualsMaps(lhs interface{}, rhs interface{}, budget *int, maps *bool) bool {
 	if *budget--; *budget < 0 {
 		return false
 	}
@@ -1621,7 +1701,7 @@ func jsonEquals(lhs interface{}, rhs interface{}, budget *int) bool {
 			return false
 		}
 		for i := range l {
-			if !jsonEquals(l[i], r[i], budget) {
+			if !jsonEqualsMaps(l[i], r[i], budget, maps) {
 				return false
 			}
 		}
@@ -1632,13 +1712,14 @@ func jsonEquals(lhs interface{}, rhs interface{}, budget *int) bool {
 			*budget = -1
 			return false
 		}
+		*maps = true
 		for k, lv := range l {
 			var rv, found = r[k]
 			if !found {
 				*budget = -1
 				return false
 			}
-			if !jsonEquals(lv, rv, budget) {
+			if !jsonEqualsMaps(lv, rv, budget, maps) {
 				return false
 			}
 		}
@@ -1712,6 +1793,18 @@ func (t *tracker) find(id int) int {
 		id = t.parent[id]
 	}
 	return id
+}
+
+// joinedStrict is joined for a pair compared as reflect.DeepEqual does,
+// also in the ordered walk: such a pair requires identical types, maps
+// included, so no key type direction depends on the order it is met in, and
+// joining it by transitivity keeps a cycle of structs linear.
+func (t *tracker) joinedStrict(l int, r int) bool {
+	var ordered = t.ordered
+	t.ordered = false
+	var joined = t.joined(l, r)
+	t.ordered = ordered
+	return joined
 }
 
 // joined reports whether l and r were already joined, joining them if not.

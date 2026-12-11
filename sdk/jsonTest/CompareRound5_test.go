@@ -586,3 +586,106 @@ func TestCompareSmallValuesBesideADeepOneStayInPlace(t *testing.T) {
 		}
 	}
 }
+
+type sharedLink struct {
+	Next *sharedLink
+	V    float64
+}
+
+// linkChain is a fresh acyclic chain of n structs linked by pointers.
+func linkChain(n int) *sharedLink {
+	var head *sharedLink
+	for i := 0; i < n; i++ {
+		head = &sharedLink{Next: head, V: float64(i)}
+	}
+	return head
+}
+
+// Equal acyclic values shared on both sides are not cycles: k distinct
+// chains of structs per side, paired every way beside mixed-key maps that
+// send the comparison to its ordered walk, still compare equal and match.
+func TestSharedAcyclicStructsBesideMixedKeyMapsMatch(t *testing.T) {
+	var fill = func(n int, anyKeys bool) interface{} {
+		if anyKeys {
+			var m = map[interface{}]interface{}{}
+			for i := 0; i < n; i++ {
+				m[strconv.Itoa(i)] = "v"
+			}
+			return m
+		}
+		var m = map[string]interface{}{}
+		for i := 0; i < n; i++ {
+			m[strconv.Itoa(i)] = "v"
+		}
+		return m
+	}
+	// [A,C,C] against [B,B,D]: A,B interface{}-keyed, C,D string-keyed, all
+	// too large to compare in place.
+	var candidate = []interface{}{fill(80, true), fill(80, false), nil}
+	candidate[2] = candidate[1]
+	var needle = []interface{}{fill(80, true), nil, fill(80, false)}
+	needle[1] = needle[0]
+	const k = 12
+	var lefts, rights [k]*sharedLink
+	for i := range lefts {
+		lefts[i], rights[i] = linkChain(2000), linkChain(2000)
+	}
+	for i := 0; i < k; i++ {
+		for j := 0; j < k; j++ {
+			candidate = append(candidate, lefts[i])
+			needle = append(needle, rights[j])
+		}
+	}
+	var evaluator = eval.Evaluator{}
+	var deep = deepChain(directDepthPlus)
+	assert(0, evaluator.Compare(reflect.ValueOf([]interface{}{deep, candidate}), reflect.ValueOf([]interface{}{deep, needle})), t)
+	for _, op := range []string{"in", "contains"} {
+		withinBound(t, op, 10*time.Second, func() {
+			var vars = map[string]interface{}{"h": []interface{}{candidate}, "n": needle}
+			if !jsonexpr.EvaluateBooleanExpr(membershipExpr(op), vars) {
+				t.Errorf("%s: equal acyclic shared structs beside compatible mixed-key maps did not match", op)
+			}
+		})
+	}
+}
+
+// A map pair compared in place keeps its key-type direction. Lists too
+// large to compare in place, each ending in a small map, are paired so that
+// the last pair is joined by transitivity: its maps, interface{} keys on the
+// left against string keys on the right, cannot be looked up in that order,
+// and the lists are unequal on the tracked path, as on the direct path and
+// in v1.4.0.
+func TestInPlaceMapPairsKeepTheirKeyDirection(t *testing.T) {
+	var wrapper = func(m interface{}) []interface{} {
+		var l []interface{}
+		for i := 0; i < 70; i++ {
+			l = append(l, float64(i))
+		}
+		return append(l, m)
+	}
+	var stringKeys = func() interface{} { return map[string]interface{}{"tag": "beta"} }
+	var anyKeys = func() interface{} { return map[interface{}]interface{}{"tag": "beta"} }
+	var x, y = wrapper(stringKeys()), wrapper(anyKeys())
+	var p, q = wrapper(anyKeys()), wrapper(stringKeys())
+	var lhs, rhs = []interface{}{x, y, x, y}, []interface{}{p, p, q, q}
+	var evaluator = eval.Evaluator{}
+	assert(nil, evaluator.Compare(reflect.ValueOf(lhs), reflect.ValueOf(rhs)), t)
+	var deep = deepChain(directDepthPlus)
+	assert(nil, evaluator.Compare(reflect.ValueOf([]interface{}{deep, lhs}), reflect.ValueOf([]interface{}{deep, rhs})), t)
+	for _, op := range []string{"in", "contains"} {
+		var vars = map[string]interface{}{"h": []interface{}{[]interface{}{deep, lhs}}, "n": []interface{}{deep, rhs}}
+		assert(false, jsonexpr.EvaluateBooleanExpr(membershipExpr(op), vars), t)
+	}
+}
+
+// Struct rings beside mixed-key maps scale linearly in the ordered walk: a
+// ring of 100,000 against one of 100,001 matches in about the time of the
+// first walk.
+func TestMembershipLongStructRingsWithMixedKeyMapsAreLinear(t *testing.T) {
+	var candidate, needle = mixedKeyCandidate(false)
+	candidate = append(candidate, structRingValue(100000, "a"))
+	needle = append(needle, structRingValue(100001, "a"))
+	withinBound(t, "in", 5*time.Second, func() {
+		assert(true, jsonexpr.EvaluateBooleanExpr(membershipExpr("in"), map[string]interface{}{"h": []interface{}{candidate}, "n": needle}), t)
+	})
+}
