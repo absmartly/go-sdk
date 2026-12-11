@@ -1394,8 +1394,13 @@ func leaf(v interface{}) bool {
 // step.
 func leafEquals(lhs interface{}, rhs interface{}) (equal bool, ok bool) {
 	var budget = leafListLength
-	if equal = jsonEquals(lhs, rhs, &budget); budget >= 0 {
+	if equal = jsonEquals(lhs, rhs, &budget, 0); budget >= 0 {
 		return equal, true
+	}
+	if budget == jsonTooDeep {
+		// A deep value, such as a long chain of lists, takes a step at once:
+		// trying it in place at every level would cost each level again.
+		return false, false
 	}
 	// Any other small pair, such as a pointer to a short list, is compared
 	// as directEquals does within directInline steps; a cycle or a larger
@@ -1411,8 +1416,13 @@ const directInline = 16
 
 // jsonEquals is directEquals on values JSON decodes to, one step of the
 // budget per value; it sets the budget below zero, and its result is then
-// meaningless, on any other value or when the budget runs out.
-func jsonEquals(lhs interface{}, rhs interface{}, budget *int) bool {
+// meaningless, on any other value or when the budget runs out, and to
+// jsonTooDeep past jsonDepth levels.
+func jsonEquals(lhs interface{}, rhs interface{}, budget *int, depth int) bool {
+	if depth > jsonDepth {
+		*budget = jsonTooDeep
+		return false
+	}
 	if *budget--; *budget < 0 {
 		return false
 	}
@@ -1428,7 +1438,7 @@ func jsonEquals(lhs interface{}, rhs interface{}, budget *int) bool {
 			return false
 		}
 		for i := range l {
-			if !jsonEquals(l[i], r[i], budget) {
+			if !jsonEquals(l[i], r[i], budget, depth+1) {
 				return false
 			}
 		}
@@ -1445,7 +1455,7 @@ func jsonEquals(lhs interface{}, rhs interface{}, budget *int) bool {
 				*budget = -1
 				return false
 			}
-			if !jsonEquals(lv, rv, budget) {
+			if !jsonEquals(lv, rv, budget, depth+1) {
 				return false
 			}
 		}
@@ -1455,8 +1465,13 @@ func jsonEquals(lhs interface{}, rhs interface{}, budget *int) bool {
 	return false
 }
 
-// leafListLength is the most values leafEquals compares in place.
-const leafListLength = 64
+// leafListLength is the most values leafEquals compares in place, and
+// jsonDepth the deepest nesting; jsonTooDeep marks a value past it.
+const (
+	leafListLength = 64
+	jsonDepth      = 4
+	jsonTooDeep    = -2
+)
 
 // node is the identity of the list or map v, reached from source; box is
 // the interface that holds v, and parent the identity of the list or map

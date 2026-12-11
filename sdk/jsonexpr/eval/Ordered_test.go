@@ -103,3 +103,31 @@ func TestOrderedWalkKeepsItsDifference(t *testing.T) {
 		t.Error("the ordered walk's difference was not kept for the session")
 	}
 }
+
+// A deep chain is not tried in place at every level: one past jsonDepth
+// gives up at once, so the in-place check costs a bounded amount per
+// element and a chain of n lists costs O(n), not O(n*leafListLength).
+func TestInPlaceGivesUpAtOnceOnDeepValues(t *testing.T) {
+	var deep interface{} = "x"
+	for i := 0; i < 1000; i++ {
+		deep = []interface{}{deep}
+	}
+	var budget = leafListLength
+	jsonEquals(deep, deep, &budget, 0)
+	if budget != jsonTooDeep {
+		t.Fatalf("a chain of 1000 lists left budget %d, want jsonTooDeep", budget)
+	}
+	// Six levels fit the direct fallback's steps, but are past jsonDepth: the
+	// pair takes a step instead of a second in-place try.
+	var six interface{} = "x"
+	for i := 0; i < jsonDepth+2; i++ {
+		six = []interface{}{six}
+	}
+	if _, ok := leafEquals(six, six); ok {
+		t.Error("a list past jsonDepth was compared in place")
+	}
+	var shallow = []interface{}{[]interface{}{[]interface{}{1.0}}}
+	if equal, ok := leafEquals(shallow, []interface{}{[]interface{}{[]interface{}{1.0}}}); !ok || !equal {
+		t.Errorf("a 3-level list: equal=%v ok=%v, want compared in place and equal", equal, ok)
+	}
+}
