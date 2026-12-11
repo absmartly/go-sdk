@@ -210,6 +210,27 @@ func TestChainsDifferingInALeafBesideTheChain(t *testing.T) {
 		}
 		return v
 	}
+	// A leaf on one side and a pointer to the same number on the other
+	// differ, as v1.4.0 found when comparing them inside lists.
+	var one = 1.0
+	var pointer = &one
+	var mixed = func(leaf interface{}) interface{} {
+		var v interface{} = "end"
+		for i := 0; i < 200; i++ {
+			var l interface{} = 1.0
+			if i == 150 {
+				l = leaf
+			}
+			v = []interface{}{v, l}
+		}
+		return v
+	}
+	var e0 Evaluator
+	var want = e0.Compare(reflect.ValueOf([]interface{}{1.0}), reflect.ValueOf([]interface{}{&pointer}))
+	var deep = testChain("lists", 4200)
+	if got := e0.Compare(reflect.ValueOf([]interface{}{deep, mixed(1.0)}), reflect.ValueOf([]interface{}{deep, mixed(&pointer)})); got != want {
+		t.Errorf("a leaf against a pointer beside a chain: %v, want %v as in a plain list", got, want)
+	}
 	for _, at := range []int{10, 500, 2500} {
 		var lhs, rhs = mk(3000, at, "x"), mk(3000, at, "y")
 		var e Evaluator
@@ -260,6 +281,16 @@ func TestInPlaceSkipChainEnds(t *testing.T) {
 		{"empty end", wrap(100, []interface{}{}), 100 - 63 - 1},
 		// A fork of two one-value lists costs 5: the last 59 levels fit.
 		{"fork end", wrap(100, []interface{}{[]interface{}{1.0}, []interface{}{"y"}}), 100 - 59 - 1},
+		// A level of chainWidth values (three leaves and the chain) is still
+		// a level: the end leaf and the last 15 such levels, of cost 4 each,
+		// fit; the outer one-value list and the other 85 levels do not.
+		{"widest level", wrap(1, func() interface{} {
+			var v interface{} = "x"
+			for i := 0; i < 100; i++ {
+				v = []interface{}{v, "a", "b", "c"}
+			}
+			return v
+		}()), 101 - 15 - 1},
 		// A level of five leaves and a chain is wider than chainWidth: the
 		// chain above it ends there, at a value too large to count.
 		{"wide level", wrap(100, []interface{}{wrap(100, "x"), "a", "b", "c", "d"}), 100 - 1},
@@ -298,5 +329,20 @@ func TestSharedChainsAreMeasuredOnce(t *testing.T) {
 	}
 	if tr.measured > 4 {
 		t.Errorf("1000 references to one chain measured it %d times", tr.measured)
+	}
+}
+
+// A slice and a shorter slice of the same array are different chains: the
+// skip measured for one is not used for the other.
+func TestChainSkipsAreKeptPerSlice(t *testing.T) {
+	// big is not a chain level (too many values); its first element alone is.
+	var big = []interface{}{testChain("lists", 1000), "a", "b", "c", "d", "e"}
+	var narrow = big[:1]
+	var tr tracker
+	if skip := tr.skip(narrow); skip < 0 {
+		t.Fatalf("a one-value list heading a chain of 1000: skip %d", skip)
+	}
+	if skip := tr.skip(big); skip != -1 {
+		t.Errorf("the whole slice, not a chain, got skip %d, want -1", skip)
 	}
 }

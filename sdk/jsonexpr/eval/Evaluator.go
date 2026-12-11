@@ -1005,10 +1005,10 @@ type tracker struct {
 	orderedSteps int
 	// inPlace counts the pairs tried in place, and measured the chains
 	// measured (both read by tests); skips holds inPlaceSkip of the chains
-	// measured, by the address of their first level, so many references to
-	// one chain measure it once.
+	// measured, by their first level (see skip), so many references to one
+	// chain measure it once.
 	inPlace  int
-	skips    map[uintptr]int
+	skips    map[[2]uintptr]int
 	measured int
 }
 
@@ -1387,8 +1387,10 @@ func (t *tracker) step(p tracked) bool {
 }
 
 // pushElements is step's loop over two lists of the type audience values
-// decode to: an element pair that holds no other values is compared at
-// once, as directEquals does, and only the others are pushed.
+// decode to: a small element pair is compared in place (see leafEquals), and
+// only the others are pushed. While deep >= 0, the list is a level of a
+// chain too long to compare in place: its leaves are compared at once and
+// its other value is pushed without trying.
 func (t *tracker) pushElements(lhs []interface{}, rhs []interface{}, lid int, rid int, at int, deep int) bool {
 	for i := len(lhs) - 1; i >= 0; i-- {
 		var le, re = lhs[i], rhs[i]
@@ -1448,29 +1450,32 @@ func leafEquals(lhs interface{}, rhs interface{}) (equal bool, ok bool) {
 	return equal, budget >= 0
 }
 
-// skip is inPlaceSkip(v), measured once per chain in this comparison.
+// skip is inPlaceSkip(v), measured once per chain head in this comparison:
+// a list by its array and length (a shorter slice of the same array is
+// another list), an object by its map.
 func (t *tracker) skip(v interface{}) int {
-	var address uintptr
+	var key [2]uintptr
 	switch l := v.(type) {
 	case []interface{}:
 		if len(l) > 0 {
-			address = reflect.ValueOf(l).Pointer()
+			key = [2]uintptr{reflect.ValueOf(l).Pointer(), uintptr(len(l))}
 		}
 	case map[string]interface{}:
-		address = reflect.ValueOf(l).Pointer()
+		key = [2]uintptr{reflect.ValueOf(l).Pointer(), 0}
 	default:
 		return -1
 	}
-	if skip, ok := t.skips[address]; ok && address != 0 {
+	var address = key[0]
+	if skip, ok := t.skips[key]; ok && address != 0 {
 		return skip
 	}
 	t.measured++
 	var skip = inPlaceSkip(v)
 	if address != 0 {
 		if t.skips == nil {
-			t.skips = map[uintptr]int{}
+			t.skips = map[[2]uintptr]int{}
 		}
-		t.skips[address] = skip
+		t.skips[key] = skip
 	}
 	return skip
 }
