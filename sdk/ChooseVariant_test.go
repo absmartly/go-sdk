@@ -164,7 +164,8 @@ func assign(hash []int8, l [][]float64, s [][]uint32, e []int, t *testing.T) {
 }
 
 func assert(want int, got int, t *testing.T) {
+	t.Helper()
 	if got != want {
-		t.Errorf("got %q, wanted %q", got, want)
+		t.Errorf("got %#v, wanted %#v", got, want)
 	}
 }

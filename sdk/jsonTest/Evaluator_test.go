@@ -715,16 +715,17 @@ func TestExtractVarMixedArrayMap(t *testing.T) {
 }
 
 func assert(want interface{}, got interface{}, t *testing.T) {
+	t.Helper()
 	var wanttp = reflect.ValueOf(want)
 	var gottp = reflect.ValueOf(got)
 	if wanttp.Kind() != gottp.Kind() {
-		t.Errorf("got %q, wanted %q", got, want)
+		t.Errorf("got %#v, wanted %#v", got, want)
 		return
 	}
 	if gottp.Kind() == reflect.Array || gottp.Kind() == reflect.Slice {
 
 		if gottp.Len() != wanttp.Len() {
-			t.Errorf("got %q, wanted %q", got, want)
+			t.Errorf("got %#v, wanted %#v", got, want)
 			return
 		}
 		for i := 0; i < gottp.Len(); i++ {
@@ -736,14 +737,14 @@ func assert(want interface{}, got interface{}, t *testing.T) {
 				return
 			}
 			if gottp.Index(i).Interface() != wanttp.Index(i).Interface() {
-				t.Errorf("got %q, wanted %q", got, want)
+				t.Errorf("got %#v, wanted %#v", got, want)
 				return
 			}
 		}
 		return
 	} else if gottp.Kind() == reflect.Map {
 		if gottp.Len() != wanttp.Len() {
-			t.Errorf("got %q, wanted %q", got, want)
+			t.Errorf("got %#v, wanted %#v", got, want)
 			return
 		}
 
@@ -758,13 +759,13 @@ func assert(want interface{}, got interface{}, t *testing.T) {
 				continue
 			}
 			if rentry.Interface() != entry.Value().Interface() {
-				t.Errorf("got %q, wanted %q", got, want)
+				t.Errorf("got %#v, wanted %#v", got, want)
 				return
 			}
 		}
 		return
 	} else if got != want {
-		t.Errorf("got %q, wanted %q", got, want)
+		t.Errorf("got %#v, wanted %#v", got, want)
 	}
 }
 
