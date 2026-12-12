@@ -802,3 +802,28 @@ func TestInPlaceObjectsWithoutMixedKeyMapsStayCheap(t *testing.T) {
 		t.Errorf("plain objects on the tracked path: %d bytes per element", perElement)
 	}
 }
+
+// Empty maps of different key types compared in place are equal and carry
+// no key direction. Beside cycles of lists too long for the ordered walk's
+// bound, an empty interface{}-keyed map on the left against an empty
+// string-keyed one on the right (the direction that fails when not empty)
+// still matches, as in v1.4.0, which never looks up a key in an empty map.
+func TestEmptyMixedKeyMapsInPlaceCarryNoDirection(t *testing.T) {
+	var holder = func(empty interface{}) []interface{} {
+		var l []interface{}
+		for i := 0; i < 70; i++ {
+			l = append(l, float64(i))
+		}
+		return append(l, map[string]interface{}{"e": empty})
+	}
+	// A string-keyed map on the right joined with an interface{}-keyed one
+	// on the left elsewhere, so the empty pair's direction would be checked.
+	var left = []interface{}{holder(map[interface{}]interface{}{}), map[string]interface{}{"tag": "beta"}, ringList(200)}
+	var right = []interface{}{holder(map[string]interface{}{}), map[interface{}]interface{}{"tag": "beta"}, ringList(201)}
+	for _, op := range []string{"in", "contains"} {
+		var vars = map[string]interface{}{"h": []interface{}{left}, "n": right}
+		if !jsonexpr.EvaluateBooleanExpr(membershipExpr(op), vars) {
+			t.Errorf("%s: empty mixed-key maps compared in place, beside long rings, did not match", op)
+		}
+	}
+}
