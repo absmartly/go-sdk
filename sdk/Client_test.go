@@ -111,8 +111,9 @@ func TestPublishExceptionally(t *testing.T) {
 }
 
 func assertAny(want interface{}, got interface{}, t *testing.T) {
+	t.Helper()
 	if !reflect.DeepEqual(want, got) {
-		t.Errorf("got %q, wanted %q", got, want)
+		t.Errorf("got %#v, wanted %#v", got, want)
 	}
 }
 

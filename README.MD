@@ -13,7 +13,7 @@ It provides both a blocking and an asynchronous interfaces.
 
 ## Finalization and event delivery
 
-Use `f, err := ctx.FinalizeAsync()` and then `f.Get(context.Background())` when an adapter must return all publish/error and finalize logger events before responding. Failed final publishes return the publisher error, retain queued events, and leave the context retryable. On success, `Close()` returns after the `Close` event has been logged, as in v1.1, and so does `CloseAsync()` when no events are queued. Called from inside one of the context's event loggers, it only waits for the close itself. `CloseAsync()` completes on transport and sealing and is not a logger-delivery barrier. A failed close does not restart the refresh timer.
+Use `f, err := ctx.FinalizeAsync()` and then `f.Get(context.Background())` when an adapter must return all publish/error and finalize logger events before responding. Failed final publishes return the publisher error, log it as an `Error` event, retain queued events, and leave the context retryable. `Close()` cannot return that error; use `CloseWithError()` (v1.4.1 and later) to receive it. On success, `Close()` returns after the `Close` event has been logged, as in v1.1, and so does `CloseAsync()` when no events are queued. Called from inside one of the context's event loggers, it only waits for the close itself. `CloseAsync()` completes on transport and sealing and is not a logger-delivery barrier. A failed close does not restart the refresh timer.
 
 Logger callbacks may call `Close`, `Publish`, or `Refresh`, including through a captured original context. Do not block on `FinalizeAsync()` inside a logger: it waits for logger callbacks to return.
 
@@ -24,7 +24,7 @@ The finalization event is still `sdk.Close` with the value `"Close"`; `sdk.Final
 ### Install the SDK
 
 ```bash
-go get github.com/absmartly/go-sdk/sdk@v1.4.0
+go get github.com/absmartly/go-sdk/sdk@v1.4.1
 ```
 
 ### Dependencies
@@ -504,6 +504,15 @@ same name always takes precedence, including one set after the context is
 created. These values are not added to the publish payload; the collector
 attaches them to every exposure server-side.
 
+Audience filters and assignment-rule conditions can use `contains` (v1.4.1 and
+later) wherever they use `in`: it is an alias of `in`, with the haystack first
+and the needle second (an element of a list, a substring of a string, or a key
+of a map):
+
+```json
+{"filter": [{"contains": [{"var": "tags"}, {"value": "beta"}]}]}
+```
+
 Audience filters and assignment-rule conditions can compare semantic versions
 with `semver_eq`, `semver_gt`, `semver_gte`, `semver_lt` and `semver_lte`. A
 leading `v` and build metadata are ignored, missing parts count as `0`, and a
@@ -744,8 +753,14 @@ The `Close()` method will ensure all events have been published to the A/B Smart
 **Synchronously:**
 
 ```go
-ctx.Close() // blocks until all pending events are published
+if err := ctx.CloseWithError(); err != nil {
+    // The events are still queued and the context is still open:
+    // call CloseWithError (or Publish) again to retry.
+    log.Printf("Failed to publish pending events: %v", err)
+}
 ```
+
+`ctx.Close()` does the same but returns nothing; a failed final publish is then only reported as an `Error` event to the event logger.
 
 **Asynchronously:**
 
