@@ -34,20 +34,31 @@ func membershipExpr(op string) []interface{} {
 	}}}
 }
 
-// A one-element array of a pointer to the interface holding it, compared with
-// a slice holding itself: both are cycles, and neither side starts with a
-// pointer on the other.
-func TestCompareCyclicArrayWithCyclicSlice(t *testing.T) {
+// A one-element array of a pointer to the interface holding it, against a
+// slice holding itself: both are cycles, and neither side starts with a
+// pointer on the other. v1.4.0 overflows the stack here. The comparison
+// returns, and matches in both orders: a list and an array compare by
+// elements and pointers and interfaces are followed, so every finite
+// unrolling of the two is equal, as v1.4.0 finds for them.
+func TestCompareCyclicArrayWithCyclicSliceReturnsAMatch(t *testing.T) {
 	var boxed interface{}
 	boxed = [1]*interface{}{&boxed}
 	var slice = []interface{}{nil}
 	slice[0] = slice
 	for _, op := range []string{"in", "contains"} {
 		withinBound(t, op, 5*time.Second, func() {
-			jsonexpr.EvaluateBooleanExpr(membershipExpr(op), map[string]interface{}{"h": []interface{}{boxed}, "n": slice})
-			jsonexpr.EvaluateBooleanExpr(membershipExpr(op), map[string]interface{}{"h": []interface{}{slice}, "n": boxed})
+			assert(true, jsonexpr.EvaluateBooleanExpr(membershipExpr(op), map[string]interface{}{"h": []interface{}{boxed}, "n": slice}), t)
+			assert(true, jsonexpr.EvaluateBooleanExpr(membershipExpr(op), map[string]interface{}{"h": []interface{}{slice}, "n": boxed}), t)
 		})
 	}
+	// A finite unrolling of each, 50 levels deep, which v1.4.0 also finds
+	// equal.
+	var array, list interface{} = "x", "x"
+	for i := 0; i < 50; i++ {
+		var box = array
+		array, list = [1]*interface{}{&box}, []interface{}{list}
+	}
+	assert(0, eval.Evaluator{}.Compare(reflect.ValueOf(array), reflect.ValueOf(list)), t)
 }
 
 // Two cyclic lists whose periods differ are compared in time close to linear
