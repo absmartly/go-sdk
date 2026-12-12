@@ -115,9 +115,9 @@ func TestReadyErrorSeenByErrorLoggerAndCopies(t *testing.T) {
 	}
 }
 
-// Cross-SDK scenario 229: after a refresh of a failed context, the context
-// stays failed and keeps its error. (This SDK's Refresh still fetches and
-// installs the data there, as v1.1.1 did; IsFailed and ReadyError are kept.)
+// A refresh of a failed context keeps IsFailed and ReadyError. Unlike the
+// JavaScript and Java SDKs (cross-SDK scenario 229), Refresh still fetches and
+// installs the data on a failed context, as in v1.1.1.
 func TestReadyErrorKeptAfterRefreshOfFailedContext(t *testing.T) {
 	setUp()
 	var config = CreateDefaultContextConfig()

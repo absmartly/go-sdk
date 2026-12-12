@@ -981,9 +981,10 @@ func (c *Context) IsFailed() bool {
 // atomic.Value can only hold with one concrete type.
 type readyErrorValue struct{ err error }
 
-// ReadyError returns the error that made loading the context's data fail, the
-// one IsFailed reports and the Error event carries, or nil when the data
-// loaded or is still loading. As readyError() in the JavaScript and Java SDKs.
+// ReadyError returns the error that made the initial load of the context's
+// data fail, the one the Error event carried when IsFailed turned true, or nil
+// while the data is loading or after it loaded. As readyError() in the
+// JavaScript and Java SDKs. Like IsFailed, it is kept after a Refresh.
 func (c *Context) ReadyError() error {
 	if value, ok := c.live().state().readyError_.Load().(readyErrorValue); ok {
 		return value.err
@@ -4602,6 +4603,7 @@ func (c *Context) SetDataFailed(err error) {
 	st.indexVariables_ = map[string][]ExperimentVariables{}
 	c.IndexVariables_ = map[interface{}]interface{}{}
 	c.Data_ = jsonmodels.ContextData{}
+	// Before Failed_, so a reader that sees IsFailed sees the error too.
 	st.readyError_.Store(readyErrorValue{err})
 	c.Ready_.Store(true)
 	c.Failed_.Store(true)

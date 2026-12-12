@@ -66,32 +66,20 @@ func (e DefaultHttpClient) DefaultHttpClientConfig(config DefaultHttpClientConfi
 	})
 }
 
-// Get sends Accept-Encoding: br, gzip unless headers sets Accept-Encoding, and
-// returns the response with its body decoded when the server answered with
-// Content-Encoding gzip or br.
+// Get sends Accept-Encoding: br, gzip, which an Accept-Encoding in headers
+// replaces, and returns the response with its body decoded when the server
+// answered with Content-Encoding gzip or br.
 func (e DefaultHttpClient) Get(url string, query map[string]string, headers map[string]string) *future.Future {
 
 	fut := future.Call(func() (future.Value, error) {
-		var request = e.httpClient_.R().SetQueryParams(query)
-		if !hasHeader(headers, "Accept-Encoding") {
-			request.SetHeader("Accept-Encoding", contextAcceptEncoding)
-		}
-		var response, err = request.SetHeaders(headers).Get(url)
+		var response, err = e.httpClient_.R().SetQueryParams(query).
+			SetHeader("Accept-Encoding", contextAcceptEncoding).SetHeaders(headers).Get(url)
 		if err != nil {
 			return response, err
 		}
 		return response, decodeBrotli(response)
 	})
 	return fut
-}
-
-func hasHeader(headers map[string]string, name string) bool {
-	for key := range headers {
-		if http.CanonicalHeaderKey(key) == name {
-			return true
-		}
-	}
-	return false
 }
 
 // decodeBrotli replaces a br response body with its decoded bytes. Resty has

@@ -106,9 +106,14 @@ func TestGetContextDataDecodesGzip(t *testing.T) {
 }
 
 func TestGetContextDataDecodesBrotli(t *testing.T) {
-	var server = newContextServer(t, http.StatusOK, "br", brotliBytes(t, compressedContextBody))
-	var value, err = fetchContextData(t, server)
-	wantCompressedContext(t, value, err)
+	// Content-Encoding values are case-insensitive.
+	for _, encoding := range []string{"br", "BR", " br "} {
+		t.Run(encoding, func(t *testing.T) {
+			var server = newContextServer(t, http.StatusOK, encoding, brotliBytes(t, compressedContextBody))
+			var value, err = fetchContextData(t, server)
+			wantCompressedContext(t, value, err)
+		})
+	}
 }
 
 // A response with no Content-Encoding (or identity) is read as it is.
