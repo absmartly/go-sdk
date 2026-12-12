@@ -121,6 +121,11 @@ type contextState struct {
 	// logger waiting for itself, so it returns at once.
 	readyDeliverer_ *uint64
 
+	// readyError_ holds a readyErrorValue with the error SetDataFailed was
+	// given, which ReadyError returns. It is never cleared: a failed
+	// context stays failed.
+	readyError_ atomic.Value
+
 	// loggers_ records the goroutines that are inside an event logger call
 	// on this context, so a blocking Close from a logger does not wait for
 	// logger delivery that cannot finish until it returns.
@@ -970,6 +975,20 @@ func (c *Context) IsReady() bool {
 
 func (c *Context) IsFailed() bool {
 	return c.Failed_.Load().(bool)
+}
+
+// readyErrorValue boxes the error in contextState.readyError_, which an
+// atomic.Value can only hold with one concrete type.
+type readyErrorValue struct{ err error }
+
+// ReadyError returns the error that made loading the context's data fail, the
+// one IsFailed reports and the Error event carries, or nil when the data
+// loaded or is still loading. As readyError() in the JavaScript and Java SDKs.
+func (c *Context) ReadyError() error {
+	if value, ok := c.live().state().readyError_.Load().(readyErrorValue); ok {
+		return value.err
+	}
+	return nil
 }
 
 func (c *Context) IsClosed() bool {
@@ -4583,6 +4602,7 @@ func (c *Context) SetDataFailed(err error) {
 	st.indexVariables_ = map[string][]ExperimentVariables{}
 	c.IndexVariables_ = map[interface{}]interface{}{}
 	c.Data_ = jsonmodels.ContextData{}
+	st.readyError_.Store(readyErrorValue{err})
 	c.Ready_.Store(true)
 	c.Failed_.Store(true)
 	c.DataLock.Unlock()

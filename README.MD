@@ -24,13 +24,16 @@ The finalization event is still `sdk.Close` with the value `"Close"`; `sdk.Final
 ### Install the SDK
 
 ```bash
-go get github.com/absmartly/go-sdk/sdk@v1.4.1
+go get github.com/absmartly/go-sdk/sdk@v1.5.0
 ```
 
 ### Dependencies
 ```
 github.com/go-resty/resty/v2@v2.16.5
+github.com/andybalholm/brotli@v1.1.0
 ```
+
+The default HTTP client asks for the context data compressed (`Accept-Encoding: br, gzip`) and decodes it; `andybalholm/brotli` (pure Go, no cgo) decodes Brotli, which the Go standard library cannot.
 
 ## Import and Initialize the SDK
 
@@ -278,7 +281,7 @@ contextConfig := sdk.ContextConfig{
 ctx := absmartly.CreateContext(contextConfig)
 _ = ctx.WaitUntilReady()
 if ctx.IsFailed() {
-    log.Fatal("Failed to initialize context: could not load experiment data")
+    log.Fatalf("Failed to initialize context: %v", ctx.ReadyError())
 }
 
 log.Println("Context ready")
@@ -363,7 +366,7 @@ contextConfig := sdk.ContextConfig{
 ctx := absmartly.CreateContext(contextConfig)
 _ = ctx.WaitUntilReady()
 if ctx.IsFailed() {
-    log.Fatal("Failed to initialize context: could not load experiment data")
+    log.Fatalf("Failed to initialize context: %v", ctx.ReadyError())
 }
 ```
 

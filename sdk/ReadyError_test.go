@@ -1,0 +1,156 @@
+package sdk
+
+import (
+	"errors"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/absmartly/go-sdk/sdk/future"
+	"github.com/absmartly/go-sdk/sdk/jsonmodels"
+)
+
+// Cross-SDK scenario 200: ReadyError returns the error that failed the data
+// load, as readyError() does in the JavaScript and Java SDKs.
+func TestReadyErrorWithCompletedFailedFuture(t *testing.T) {
+	setUp()
+	var config = CreateDefaultContextConfig()
+	config.Units_ = units
+	var loadErr = errors.New("FAILED")
+	var failed, done = future.New()
+	done(nil, loadErr)
+
+	var context = CreateTestContext(config, failed)
+	assertAny(true, context.IsFailed(), t)
+	if got := context.ReadyError(); got != loadErr {
+		t.Fatalf("ReadyError() = %v, want %v", got, loadErr)
+	}
+}
+
+func TestReadyErrorWithPendingFailedFuture(t *testing.T) {
+	setUp()
+	var config = CreateDefaultContextConfig()
+	config.Units_ = units
+	var loadErr = errors.New("FAILED")
+	var pending, done = future.New()
+
+	var context = CreateTestContext(config, pending)
+	assertAny(nil, context.ReadyError(), t)
+	done(nil, loadErr)
+	context.WaitUntilReady()
+	assertAny(true, context.IsFailed(), t)
+	if got := context.ReadyError(); got != loadErr {
+		t.Fatalf("ReadyError() = %v, want %v", got, loadErr)
+	}
+}
+
+func TestReadyErrorIsNilWhenLoaded(t *testing.T) {
+	setUp()
+	var config = CreateDefaultContextConfig()
+	config.Units_ = units
+
+	var context = CreateTestContext(config, dataFutureReady)
+	assertAny(false, context.IsFailed(), t)
+	assertAny(nil, context.ReadyError(), t)
+
+	var pending = CreateTestContext(config, dataFuture)
+	assertAny(nil, pending.ReadyError(), t)
+	dataFuture.SetResult(data, nil)
+	pending.WaitUntilReady()
+	assertAny(false, pending.IsFailed(), t)
+	assertAny(nil, pending.ReadyError(), t)
+}
+
+// A provider future settled with something other than ContextData fails the
+// context with a TypeError; ReadyError returns that error.
+func TestReadyErrorReturnsTypeError(t *testing.T) {
+	setUp()
+	var config = CreateDefaultContextConfig()
+	config.Units_ = units
+	var wrong, done = future.New()
+	done("not context data", nil)
+
+	var context = CreateTestContext(config, wrong)
+	assertAny(true, context.IsFailed(), t)
+	var typeErr *TypeError
+	if !errors.As(context.ReadyError(), &typeErr) {
+		t.Fatalf("ReadyError() = %#v, want a *TypeError", context.ReadyError())
+	}
+}
+
+type readyErrorLogger struct {
+	mu   sync.Mutex
+	seen []error
+}
+
+func (l *readyErrorLogger) HandleEvent(context Context, event EventType, data interface{}) {
+	if event == Error {
+		l.mu.Lock()
+		l.seen = append(l.seen, context.ReadyError())
+		l.mu.Unlock()
+	}
+}
+
+// The Error event's logger, given a copy of the context, already sees the
+// error, and copies of the context return it.
+func TestReadyErrorSeenByErrorLoggerAndCopies(t *testing.T) {
+	setUp()
+	var config = CreateDefaultContextConfig()
+	config.Units_ = units
+	var logger = &readyErrorLogger{}
+	config.EventLogger_ = logger
+	var loadErr = errors.New("FAILED")
+	var pending, done = future.New()
+
+	var context = CreateTestContext(config, pending)
+	var copied = *context
+	done(nil, loadErr)
+	context.WaitUntilReady()
+
+	logger.mu.Lock()
+	assertAny([]error{loadErr}, logger.seen, t)
+	logger.mu.Unlock()
+	if got := copied.ReadyError(); got != loadErr {
+		t.Fatalf("copy ReadyError() = %v, want %v", got, loadErr)
+	}
+}
+
+// Cross-SDK scenario 229: after a refresh of a failed context, the context
+// stays failed and keeps its error. (This SDK's Refresh still fetches and
+// installs the data there, as v1.1.1 did; IsFailed and ReadyError are kept.)
+func TestReadyErrorKeptAfterRefreshOfFailedContext(t *testing.T) {
+	setUp()
+	var config = CreateDefaultContextConfig()
+	config.Units_ = units
+	var loadErr = errors.New("FAILED")
+	var failed, done = future.New()
+	done(nil, loadErr)
+
+	var context = CreateTestContext(config, failed)
+	setFut(dataFutureRefresh)
+	context.Refresh()
+	assertAny(true, context.IsFailed(), t)
+	if got := context.ReadyError(); got != loadErr {
+		t.Fatalf("ReadyError() = %v, want %v", got, loadErr)
+	}
+}
+
+// SetDataFailed on a v1.1.1-style literal records the error too.
+func TestReadyErrorOnLiteralContext(t *testing.T) {
+	var ready, failed = &atomic.Value{}, &atomic.Value{}
+	ready.Store(false)
+	failed.Store(false)
+	var context = Context{
+		Units_: map[string]string{}, Ready_: ready, Failed_: failed,
+		DataLock: &sync.RWMutex{}, ContextLock_: &sync.RWMutex{}, EventLock_: &sync.Mutex{},
+		Index_: map[string]ExperimentVariables{}, IndexVariables_: map[interface{}]interface{}{},
+		Data_: jsonmodels.ContextData{},
+	}
+	assertAny(nil, context.ReadyError(), t)
+	var loadErr = errors.New("FAILED")
+	context.SetDataFailed(loadErr)
+	assertAny(true, context.IsFailed(), t)
+	if got := context.ReadyError(); got != loadErr {
+		t.Fatalf("ReadyError() = %v, want %v", got, loadErr)
+	}
+}
