@@ -136,6 +136,21 @@ func TestReadyErrorKeptAfterRefreshOfFailedContext(t *testing.T) {
 	}
 }
 
+// A failed refresh of a loaded context does not set ReadyError, which is the
+// initial load's error only, as in the JavaScript and Java SDKs.
+func TestReadyErrorNilAfterFailedRefreshOfLoadedContext(t *testing.T) {
+	setUp()
+	var config = CreateDefaultContextConfig()
+	config.Units_ = units
+	var context = CreateTestContext(config, dataFutureReady)
+	var refreshFailed, done = future.New()
+	done(nil, errors.New("REFRESH FAILED"))
+	setFut(refreshFailed)
+	context.Refresh()
+	assertAny(false, context.IsFailed(), t)
+	assertAny(nil, context.ReadyError(), t)
+}
+
 // SetDataFailed on a v1.1.1-style literal records the error too.
 func TestReadyErrorOnLiteralContext(t *testing.T) {
 	var ready, failed = &atomic.Value{}, &atomic.Value{}
