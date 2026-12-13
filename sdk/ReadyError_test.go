@@ -2,6 +2,7 @@ package sdk
 
 import (
 	"errors"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -157,8 +158,12 @@ func TestReadyErrorOnLiteralContext(t *testing.T) {
 
 // A reader that sees IsFailed sees the error too: SetDataFailed stores it
 // first. This is a probabilistic guard: storing it after Failed_ fails this
-// test in about half the runs, not every run.
+// test in about half the runs, not every run, and only with a second CPU for
+// the reader to run on.
 func TestReadyErrorSetBeforeFailed(t *testing.T) {
+	if runtime.GOMAXPROCS(0) < 2 {
+		t.Skip("needs GOMAXPROCS >= 2 for the reader to race the store")
+	}
 	var loadErr = errors.New("FAILED")
 	for i := 0; i < 200; i++ {
 		setUp()
