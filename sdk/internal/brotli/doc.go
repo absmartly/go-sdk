@@ -6,5 +6,6 @@
 //
 // Only the decoder files are copied, unchanged except state.go, whose clear
 // calls become clearCodes and clearHTrees (compat.go). The encoder is left
-// out. Update by copying the same files from a newer release.
+// out. Update by copying the same files from a newer release; the tests here
+// pin the advisory fix and the trailing-input checks.
 package brotli
