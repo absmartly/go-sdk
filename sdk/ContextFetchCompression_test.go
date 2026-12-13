@@ -149,6 +149,21 @@ func TestGetContextDataReportsStatusOfUndecodableBrotliError(t *testing.T) {
 	}
 }
 
+// A valid br body is decoded on an error status too, so a caller of Get
+// reads the error body as sent before compression.
+func TestDefaultHttpClientGetDecodesBrotliErrorBody(t *testing.T) {
+	var server = newContextServer(t, http.StatusServiceUnavailable, "br", brotliBytes(t, compressedContextBody))
+	var httpClient = CreateDefaultHttpClient()
+	var httpConfig = CreateDefaultHttpClientConfig()
+	httpConfig.MaxRetries_ = 0
+	httpClient.DefaultHttpClientConfig(httpConfig)
+	var value, err = httpClient.Get(server.URL, nil, nil).Get(context.Background())
+	assertAny(nil, err, t)
+	var response = value.(*resty.Response)
+	assertAny(http.StatusServiceUnavailable, response.StatusCode(), t)
+	assertAny(compressedContextBody, string(response.Body()), t)
+}
+
 // Publish sends no Accept-Encoding: only the context fetch asks for
 // compression.
 func TestPublishSendsNoAcceptEncoding(t *testing.T) {
