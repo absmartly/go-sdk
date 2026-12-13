@@ -154,3 +154,39 @@ func TestReadyErrorOnLiteralContext(t *testing.T) {
 		t.Fatalf("ReadyError() = %v, want %v", got, loadErr)
 	}
 }
+
+// A reader that sees IsFailed sees the error too: SetDataFailed stores it
+// first.
+func TestReadyErrorSetBeforeFailed(t *testing.T) {
+	var loadErr = errors.New("FAILED")
+	for i := 0; i < 200; i++ {
+		setUp()
+		var config = CreateDefaultContextConfig()
+		config.Units_ = units
+		var pending, done = future.New()
+		var context = CreateTestContext(config, pending)
+		var stop = make(chan struct{})
+		var bad = make(chan struct{}, 1)
+		go func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if context.IsFailed() && context.ReadyError() == nil {
+					bad <- struct{}{}
+					return
+				}
+			}
+		}()
+		done(nil, loadErr)
+		context.WaitUntilReady()
+		close(stop)
+		select {
+		case <-bad:
+			t.Fatal("IsFailed() was true while ReadyError() was nil")
+		default:
+		}
+	}
+}
