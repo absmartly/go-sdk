@@ -157,9 +157,9 @@ func TestReadyErrorOnLiteralContext(t *testing.T) {
 }
 
 // A reader that sees IsFailed sees the error too: SetDataFailed stores it
-// first. This is a probabilistic guard: storing it after Failed_ fails this
-// test in about half the runs, not every run, and only with a second CPU for
-// the reader to run on.
+// first. This is a probabilistic guard, not a pin: with the store moved after
+// Failed_ it failed in 2-4 of 100 runs on its own and 7 of 10 full-package
+// runs (linux/arm64), and it needs a second CPU for the reader to run on.
 func TestReadyErrorSetBeforeFailed(t *testing.T) {
 	if runtime.GOMAXPROCS(0) < 2 {
 		t.Skip("needs GOMAXPROCS >= 2 for the reader to race the store")
