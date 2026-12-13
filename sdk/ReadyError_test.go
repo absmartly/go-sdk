@@ -156,7 +156,8 @@ func TestReadyErrorOnLiteralContext(t *testing.T) {
 }
 
 // A reader that sees IsFailed sees the error too: SetDataFailed stores it
-// first.
+// first. This is a probabilistic guard: storing it after Failed_ fails this
+// test in about half the runs, not every run.
 func TestReadyErrorSetBeforeFailed(t *testing.T) {
 	var loadErr = errors.New("FAILED")
 	for i := 0; i < 200; i++ {

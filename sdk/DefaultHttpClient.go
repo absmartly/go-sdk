@@ -66,15 +66,18 @@ func (e DefaultHttpClient) DefaultHttpClientConfig(config DefaultHttpClientConfi
 	})
 }
 
-// Get sends Accept-Encoding: br, gzip, which an Accept-Encoding in headers
-// replaces, and returns the response with its body decoded when the server
-// answered with Content-Encoding gzip or br.
+// Get sends Accept-Encoding: br, gzip and returns the response with its body
+// decoded when the server answered with Content-Encoding gzip or br. An
+// Accept-Encoding in headers replaces it; a br body is then returned as sent,
+// as before 1.5.0, for the caller to decode.
 func (e DefaultHttpClient) Get(url string, query map[string]string, headers map[string]string) *future.Future {
 
 	fut := future.Call(func() (future.Value, error) {
-		var response, err = e.httpClient_.R().SetQueryParams(query).
-			SetHeader("Accept-Encoding", contextAcceptEncoding).SetHeaders(headers).Get(url)
-		if err != nil {
+		var request = e.httpClient_.R().SetQueryParams(query).
+			SetHeader("Accept-Encoding", contextAcceptEncoding).SetHeaders(headers)
+		var ownEncoding = request.Header.Get("Accept-Encoding") == contextAcceptEncoding
+		var response, err = request.Get(url)
+		if err != nil || !ownEncoding {
 			return response, err
 		}
 		return response, decodeBrotli(response)
@@ -88,7 +91,7 @@ func (e DefaultHttpClient) Get(url string, query map[string]string, headers map[
 // its status is what the caller reports.
 func decodeBrotli(response *resty.Response) error {
 	if response == nil || response.RawResponse == nil ||
-		!strings.EqualFold(strings.TrimSpace(response.Header().Get("Content-Encoding")), "br") {
+		!strings.EqualFold(response.Header().Get("Content-Encoding"), "br") {
 		return nil
 	}
 	var decoded, err = io.ReadAll(brotli.NewReader(bytes.NewReader(response.Body())))

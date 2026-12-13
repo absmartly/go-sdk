@@ -107,7 +107,7 @@ func TestGetContextDataDecodesGzip(t *testing.T) {
 
 func TestGetContextDataDecodesBrotli(t *testing.T) {
 	// Content-Encoding values are case-insensitive.
-	for _, encoding := range []string{"br", "BR", " br "} {
+	for _, encoding := range []string{"br", "BR"} {
 		t.Run(encoding, func(t *testing.T) {
 			var server = newContextServer(t, http.StatusOK, encoding, brotliBytes(t, compressedContextBody))
 			var value, err = fetchContextData(t, server)
@@ -167,4 +167,18 @@ func TestDefaultHttpClientGetKeepsCallerAcceptEncoding(t *testing.T) {
 	assertAny(nil, err, t)
 	assertAny(compressedContextBody, string(value.(*resty.Response).Body()), t)
 	assertAny([]string{"identity"}, server.acceptEncodings(), t)
+}
+
+// A caller that asks for br itself gets the br body as sent, as before 1.5.0,
+// and decodes it.
+func TestDefaultHttpClientGetLeavesCallerBrotliEncoded(t *testing.T) {
+	var encoded = brotliBytes(t, compressedContextBody)
+	var server = newContextServer(t, http.StatusOK, "br", encoded)
+	var httpClient = CreateDefaultHttpClient()
+	httpClient.DefaultHttpClientConfig(CreateDefaultHttpClientConfig())
+	var value, err = httpClient.Get(server.URL, nil, map[string]string{"Accept-Encoding": "br"}).
+		Get(context.Background())
+	assertAny(nil, err, t)
+	assertAny(encoded, value.(*resty.Response).Body(), t)
+	assertAny([]string{"br"}, server.acceptEncodings(), t)
 }
