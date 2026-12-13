@@ -5,7 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"github.com/absmartly/go-sdk/sdk/future"
-	"github.com/andybalholm/brotli"
+	"github.com/absmartly/go-sdk/sdk/internal/brotli"
 	"github.com/go-resty/resty/v2"
 	"io"
 	"net"
@@ -73,9 +73,11 @@ func (e DefaultHttpClient) DefaultHttpClientConfig(config DefaultHttpClientConfi
 func (e DefaultHttpClient) Get(url string, query map[string]string, headers map[string]string) *future.Future {
 
 	fut := future.Call(func() (future.Value, error) {
-		var request = e.httpClient_.R().SetQueryParams(query).
-			SetHeader("Accept-Encoding", contextAcceptEncoding).SetHeaders(headers)
-		var ownEncoding = request.Header.Get("Accept-Encoding") == contextAcceptEncoding
+		var request = e.httpClient_.R().SetQueryParams(query).SetHeaders(headers)
+		var ownEncoding = len(request.Header.Values("Accept-Encoding")) == 0
+		if ownEncoding {
+			request.SetHeader("Accept-Encoding", contextAcceptEncoding)
+		}
 		var response, err = request.Get(url)
 		if err != nil || !ownEncoding {
 			return response, err

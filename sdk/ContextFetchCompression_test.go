@@ -4,13 +4,15 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/absmartly/go-sdk/sdk/jsonmodels"
-	"github.com/andybalholm/brotli"
 	"github.com/go-resty/resty/v2"
 )
 
@@ -29,17 +31,18 @@ func gzipBytes(t *testing.T, body string) []byte {
 	return buffer.Bytes()
 }
 
+// brotliBytes returns compressedContextBody as github.com/andybalholm/brotli's
+// default writer encodes it; the SDK only has a decoder.
 func brotliBytes(t *testing.T, body string) []byte {
 	t.Helper()
-	var buffer bytes.Buffer
-	var writer = brotli.NewWriter(&buffer)
-	if _, err := writer.Write([]byte(body)); err != nil {
+	if body != compressedContextBody {
+		t.Fatalf("no br encoding of %q", body)
+	}
+	var encoded, err = hex.DecodeString("1b46000004626ea57ed9622555e7983f0984e7037c72f620d0282491b6b673e5c3c33eb5cf49641c7c23bd11eb3584282dcbd2f5d0f8c34bad11d232fd0bf5cd9d17")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := writer.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return buffer.Bytes()
+	return encoded
 }
 
 // contextServer answers GET /context with body, labelled with encoding when it
@@ -169,16 +172,41 @@ func TestDefaultHttpClientGetKeepsCallerAcceptEncoding(t *testing.T) {
 	assertAny([]string{"identity"}, server.acceptEncodings(), t)
 }
 
-// A caller that asks for br itself gets the br body as sent, as before 1.5.0,
+// A caller that sets Accept-Encoding itself, with any value or key case and
+// even the SDK's own "br, gzip", gets the br body as sent, as before 1.5.0,
 // and decodes it.
 func TestDefaultHttpClientGetLeavesCallerBrotliEncoded(t *testing.T) {
 	var encoded = brotliBytes(t, compressedContextBody)
-	var server = newContextServer(t, http.StatusOK, "br", encoded)
-	var httpClient = CreateDefaultHttpClient()
-	httpClient.DefaultHttpClientConfig(CreateDefaultHttpClientConfig())
-	var value, err = httpClient.Get(server.URL, nil, map[string]string{"Accept-Encoding": "br"}).
-		Get(context.Background())
-	assertAny(nil, err, t)
-	assertAny(encoded, value.(*resty.Response).Body(), t)
-	assertAny([]string{"br"}, server.acceptEncodings(), t)
+	for _, header := range []map[string]string{
+		{"Accept-Encoding": "br"},
+		{"Accept-Encoding": "br, gzip"},
+		{"accept-encoding": "br, gzip"},
+	} {
+		var server = newContextServer(t, http.StatusOK, "br", encoded)
+		var httpClient = CreateDefaultHttpClient()
+		httpClient.DefaultHttpClientConfig(CreateDefaultHttpClientConfig())
+		var value, err = httpClient.Get(server.URL, nil, header).Get(context.Background())
+		assertAny(nil, err, t)
+		for _, sent := range header {
+			assertAny([]string{sent}, server.acceptEncodings(), t)
+		}
+		if got := value.(*resty.Response).Body(); !bytes.Equal(got, encoded) {
+			t.Errorf("Accept-Encoding %v: body %q, want the br body as sent", header, got)
+		}
+	}
+}
+
+// GHSA-c9gr-gmg4-2vqv: the br decoder is the copy in sdk/internal/brotli,
+// which has the fix, not github.com/andybalholm/brotli before v1.2.7.
+func TestBrotliDecoderIsThePatchedCopy(t *testing.T) {
+	var deps, err = exec.Command("go", "list", "-deps", ".").Output()
+	if err != nil {
+		t.Skipf("go list: %v", err)
+	}
+	if strings.Contains(string(deps), "github.com/andybalholm/brotli") {
+		t.Fatal("sdk imports github.com/andybalholm/brotli; decode br with sdk/internal/brotli")
+	}
+	if !strings.Contains(string(deps), "github.com/absmartly/go-sdk/sdk/internal/brotli") {
+		t.Fatal("sdk does not import sdk/internal/brotli")
+	}
 }

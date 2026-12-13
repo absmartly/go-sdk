@@ -30,10 +30,9 @@ go get github.com/absmartly/go-sdk/sdk@v1.5.0
 ### Dependencies
 ```
 github.com/go-resty/resty/v2@v2.16.5
-github.com/andybalholm/brotli@v1.1.0
 ```
 
-The default HTTP client asks for the context data compressed (`Accept-Encoding: br, gzip`) and decodes it; `andybalholm/brotli` (pure Go, no cgo) decodes Brotli, which the Go standard library cannot.
+The default HTTP client asks for the context data compressed (`Accept-Encoding: br, gzip`) and decodes it; Brotli, which the Go standard library cannot decode, is decoded by a copy of the `andybalholm/brotli` v1.2.8 decoder (pure Go, MIT) in `sdk/internal/brotli`.
 
 ## Import and Initialize the SDK
 
