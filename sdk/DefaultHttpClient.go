@@ -110,6 +110,7 @@ func (e DefaultHttpClient) Get(url string, query map[string]string, headers map[
 // its status is what the caller reports.
 func decodeBrotli(response *resty.Response) error {
 	if response == nil || response.RawResponse == nil ||
+		response.StatusCode() == http.StatusNoContent || response.StatusCode() == http.StatusResetContent ||
 		!strings.EqualFold(response.Header().Get("Content-Encoding"), "br") {
 		return nil
 	}

@@ -156,6 +156,22 @@ func TestDefaultHttpClientGetPreservesPartialBrotliResponse(t *testing.T) {
 	assertAny([]string{""}, server.acceptEncodings(), t)
 }
 
+func TestDefaultHttpClientGetSkipsBrotliOnBodylessStatus(t *testing.T) {
+	for _, status := range []int{http.StatusNoContent, http.StatusResetContent} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var server = newContextServer(t, status, "br", nil)
+			var client = CreateDefaultHttpClient()
+			var value, err = client.Get(server.URL, nil, nil).Get(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var response = value.(*resty.Response)
+			assertAny(status, response.StatusCode(), t)
+			assertAny(0, len(response.Body()), t)
+		})
+	}
+}
+
 func TestGetContextDataDecodesBrotli(t *testing.T) {
 	// Content-Encoding values are case-insensitive.
 	for _, encoding := range []string{"br", "BR"} {
