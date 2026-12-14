@@ -106,6 +106,42 @@ func TestGetContextDataDecodesGzip(t *testing.T) {
 	wantCompressedContext(t, value, err)
 }
 
+func TestDefaultHttpClientGetPreservesGzipMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		configured  bool
+		headers     map[string]string
+		transparent bool
+	}{
+		{name: "unconfigured", transparent: true},
+		{name: "configured", configured: true},
+		{name: "explicit encoding", headers: map[string]string{"Accept-Encoding": "gzip"}},
+		{name: "range", headers: map[string]string{"Range": "bytes=0-100"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var server = newContextServer(t, http.StatusOK, "gzip", gzipBytes(t, compressedContextBody))
+			var client = CreateDefaultHttpClient()
+			if tc.configured {
+				client.DefaultHttpClientConfig(CreateDefaultHttpClientConfig())
+			}
+			var value, err = client.Get(server.URL, nil, tc.headers).Get(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var response = value.(*resty.Response)
+			assertAny(compressedContextBody, string(response.Body()), t)
+			assertAny(tc.transparent, response.RawResponse.Uncompressed, t)
+			if tc.transparent {
+				assertAny("", response.Header().Get("Content-Encoding"), t)
+				assertAny("", response.Header().Get("Content-Length"), t)
+				assertAny(int64(-1), response.RawResponse.ContentLength, t)
+			} else {
+				assertAny("gzip", response.Header().Get("Content-Encoding"), t)
+			}
+		})
+	}
+}
+
 func TestGetContextDataDecodesBrotli(t *testing.T) {
 	// Content-Encoding values are case-insensitive.
 	for _, encoding := range []string{"br", "BR"} {

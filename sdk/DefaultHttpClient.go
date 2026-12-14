@@ -66,8 +66,10 @@ func (e DefaultHttpClient) DefaultHttpClientConfig(config DefaultHttpClientConfi
 
 // Get sends Accept-Encoding: br, gzip and returns the response with its body
 // decoded when the server answered with Content-Encoding gzip or br. The
-// response headers are the server's, so Content-Encoding still names the
-// coding Body() was decoded from: do not decode Body() again. An
+// response headers normally retain the server's Content-Encoding even after
+// decoding. When Go would previously have negotiated and decoded gzip itself,
+// Get preserves Go's metadata instead: Uncompressed is true and the encoding
+// and length headers are removed. An
 // Accept-Encoding in headers replaces it; a br body is then returned as sent,
 // as before 1.5.0, for the caller to decode. A gzip body that does not
 // decode fails the request with resty's decode error, whatever the status, as
@@ -83,6 +85,19 @@ func (e DefaultHttpClient) Get(url string, query map[string]string, headers map[
 		var response, err = request.Get(url)
 		if err != nil || !ownEncoding {
 			return response, err
+		}
+		// Before we set Accept-Encoding ourselves, the unconfigured client
+		// let Go negotiate gzip (except for range requests). Resty now
+		// does the decoding, but callers still get the same metadata.
+		if transport, transportErr := e.httpClient_.Transport(); transportErr == nil &&
+			!transport.DisableCompression && request.Header.Get("Range") == "" &&
+			response != nil && response.RawResponse != nil &&
+			strings.EqualFold(response.Header().Get("Content-Encoding"), "gzip") {
+			raw := response.RawResponse
+			raw.Header.Del("Content-Encoding")
+			raw.Header.Del("Content-Length")
+			raw.ContentLength = -1
+			raw.Uncompressed = true
 		}
 		return response, decodeBrotli(response)
 	})
