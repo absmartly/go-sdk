@@ -983,6 +983,8 @@ type readyErrorValue struct{ err error }
 // data fail, the one the Error event carried when IsFailed turned true, or nil
 // while the data is loading or after it loaded. As readyError() in the
 // JavaScript and Java SDKs. Like IsFailed, it is kept after a Refresh.
+// Copies of a manually initialized Context share the error only if they
+// share the private state (for example, through an initialized Assigners_ map).
 func (c *Context) ReadyError() error {
 	if value, ok := c.state().readyError_.Load().(readyErrorValue); ok {
 		return value.err

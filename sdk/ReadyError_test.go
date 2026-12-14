@@ -117,11 +117,11 @@ func TestReadyErrorSeenByErrorLoggerAndCopies(t *testing.T) {
 	}
 }
 
-// ReadyError reads the state every kind of copy shares: a value copy taken
+// ReadyError reads the shared state of a value copy taken
 // before or after the failure, an event-logger snapshot, a copy or the
 // original whose Clock_ was replaced (state through Assigners_), and a copy of
-// a v1.1.1 literal.
-func TestReadyErrorOnEveryKindOfCopy(t *testing.T) {
+// a v1.1.1 literal with a shared Assigners_ map.
+func TestReadyErrorOnCopiesWithSharedState(t *testing.T) {
 	setUp()
 	var config = CreateDefaultContextConfig()
 	config.Units_ = units
