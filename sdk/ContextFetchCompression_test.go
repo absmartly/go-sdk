@@ -45,8 +45,6 @@ func brotliBytes(t *testing.T, body string) []byte {
 	return encoded
 }
 
-// contextServer answers GET /context with body, labelled with encoding when it
-// is not empty, and records each request's Accept-Encoding.
 type contextServer struct {
 	*httptest.Server
 	mu       sync.Mutex
@@ -134,6 +132,22 @@ func TestGetContextDataFailsOnCorruptBrotli(t *testing.T) {
 	}
 }
 
+// A valid br body whose final command crosses the 32 KiB boundary at which a
+// streaming brotli Reader reads its source decodes: upstream v1.2.8 rejects
+// it as excessive input when read in pieces. The stream is a 32,754-byte
+// metadata block, then a last metablock "aa" whose single command (407)
+// inserts two literals of a one-symbol code with 24 copy-length extra bits.
+func TestDefaultHttpClientGetDecodesBrotliSplitAtReadBoundary(t *testing.T) {
+	var stream = append([]byte{0xcc, 0xf8, 0x3f}, bytes.Repeat([]byte{'m'}, 32754)...)
+	stream = append(stream, 0x11, 0x00, 0x00, 0x00, 0x22, 0x2c, 0x2e, 0x0b, 0xc0, 0x8a, 0x46, 0x02)
+	var server = newContextServer(t, http.StatusOK, "br", stream)
+	var httpClient = CreateDefaultHttpClient()
+	httpClient.DefaultHttpClientConfig(CreateDefaultHttpClientConfig())
+	var value, err = httpClient.Get(server.URL, nil, nil).Get(context.Background())
+	assertAny(nil, err, t)
+	assertAny("aa", string(value.(*resty.Response).Body()), t)
+}
+
 // An error status still reports the status, not a decode error of its body.
 func TestGetContextDataReportsStatusOfUndecodableBrotliError(t *testing.T) {
 	var server = newContextServer(t, http.StatusServiceUnavailable, "br", []byte("unavailable"))
@@ -175,7 +189,6 @@ func TestPublishSendsNoAcceptEncoding(t *testing.T) {
 	assertAny([]string{""}, server.acceptEncodings(), t)
 }
 
-// An Accept-Encoding a caller passes to Get is sent as given.
 func TestDefaultHttpClientGetKeepsCallerAcceptEncoding(t *testing.T) {
 	var server = newContextServer(t, http.StatusOK, "", []byte(compressedContextBody))
 	var httpClient = CreateDefaultHttpClient()
@@ -211,9 +224,12 @@ func TestDefaultHttpClientGetLeavesCallerBrotliEncoded(t *testing.T) {
 	}
 }
 
-// GHSA-c9gr-gmg4-2vqv: the br decoder is the copy in sdk/internal/brotli,
-// which has the fix, not github.com/andybalholm/brotli before v1.2.7.
-func TestBrotliDecoderIsThePatchedCopy(t *testing.T) {
+// The sdk package imports the patched copy in sdk/internal/brotli and never
+// github.com/andybalholm/brotli, whose releases before v1.2.7 have
+// GHSA-c9gr-gmg4-2vqv. This checks the import graph only: that Get decodes br
+// is pinned by TestGetContextDataDecodesBrotli, and the decoder's fix by
+// sdk/internal/brotli's TestBlockSwitchWithOneBlockTypeIsAnError.
+func TestSDKImportsOnlyThePatchedBrotliCopy(t *testing.T) {
 	var deps, err = exec.Command("go", "list", "-deps", ".").Output()
 	if err != nil {
 		t.Skipf("go list: %v", err)

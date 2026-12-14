@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/absmartly/go-sdk/sdk/future"
+	"github.com/absmartly/go-sdk/sdk/internal"
 	"github.com/absmartly/go-sdk/sdk/jsonmodels"
 )
 
@@ -116,6 +117,57 @@ func TestReadyErrorSeenByErrorLoggerAndCopies(t *testing.T) {
 	}
 }
 
+// ReadyError reads the state every kind of copy shares: a value copy taken
+// before or after the failure, an event-logger snapshot, a copy or the
+// original whose Clock_ was replaced (state through Assigners_), and a copy of
+// a v1.1.1 literal.
+func TestReadyErrorOnEveryKindOfCopy(t *testing.T) {
+	setUp()
+	var config = CreateDefaultContextConfig()
+	config.Units_ = units
+	var loadErr = errors.New("FAILED")
+	var pending, done = future.New()
+	var context = CreateTestContext(config, pending)
+	var before = *context
+	var beforeOtherClock = *context
+	beforeOtherClock.Clock_ = internal.FixedClock{Millis_: 1}
+	done(nil, loadErr)
+	context.WaitUntilReady()
+	var after = *context
+	var afterOtherClock = *context
+	afterOtherClock.Clock_ = internal.FixedClock{Millis_: 2}
+	var snapshot = context.snapshot()
+	var copies = map[string]*Context{
+		"original": context, "copy before failure": &before, "copy after failure": &after,
+		"copy before failure, Clock_ replaced": &beforeOtherClock,
+		"copy after failure, Clock_ replaced":  &afterOtherClock, "snapshot": &snapshot,
+	}
+	for name, c := range copies {
+		if got := c.ReadyError(); got != loadErr {
+			t.Errorf("%s: ReadyError() = %v, want %v", name, got, loadErr)
+		}
+	}
+	context.Clock_ = internal.FixedClock{Millis_: 3}
+	if got := context.ReadyError(); got != loadErr {
+		t.Errorf("original, Clock_ replaced: ReadyError() = %v, want %v", got, loadErr)
+	}
+
+	var ready, failed = &atomic.Value{}, &atomic.Value{}
+	ready.Store(false)
+	failed.Store(false)
+	var literal = Context{
+		Units_: map[string]string{}, Ready_: ready, Failed_: failed,
+		DataLock: &sync.RWMutex{}, ContextLock_: &sync.RWMutex{}, EventLock_: &sync.Mutex{},
+		Index_: map[string]ExperimentVariables{}, IndexVariables_: map[interface{}]interface{}{},
+		Assigners_: map[interface{}]interface{}{},
+	}
+	var literalCopy = literal
+	literal.SetDataFailed(loadErr)
+	if got := literalCopy.ReadyError(); got != loadErr {
+		t.Errorf("copy of a literal: ReadyError() = %v, want %v", got, loadErr)
+	}
+}
+
 // A refresh of a failed context keeps IsFailed and ReadyError. Unlike the
 // JavaScript and Java SDKs (cross-SDK scenario 229), Refresh still fetches and
 // installs the data on a failed context, as in v1.1.1.
@@ -130,6 +182,11 @@ func TestReadyErrorKeptAfterRefreshOfFailedContext(t *testing.T) {
 	var context = CreateTestContext(config, failed)
 	setFut(dataFutureRefresh)
 	context.Refresh()
+	var experiments, err = context.GetExperiments()
+	assertAny(nil, err, t)
+	if len(experiments) != len(refreshData.Experiments) || len(experiments) == 0 {
+		t.Fatalf("after Refresh: experiments %v, want the %d refreshed ones installed", experiments, len(refreshData.Experiments))
+	}
 	assertAny(true, context.IsFailed(), t)
 	if got := context.ReadyError(); got != loadErr {
 		t.Fatalf("ReadyError() = %v, want %v", got, loadErr)
@@ -151,7 +208,6 @@ func TestReadyErrorNilAfterFailedRefreshOfLoadedContext(t *testing.T) {
 	assertAny(nil, context.ReadyError(), t)
 }
 
-// SetDataFailed on a v1.1.1-style literal records the error too.
 func TestReadyErrorOnLiteralContext(t *testing.T) {
 	var ready, failed = &atomic.Value{}, &atomic.Value{}
 	ready.Store(false)

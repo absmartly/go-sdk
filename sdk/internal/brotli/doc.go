@@ -4,12 +4,11 @@
 // v1.2.7 and later fix GHSA-c9gr-gmg4-2vqv (a malformed block switch could
 // panic or loop) but declare go 1.22, and earlier releases are affected.
 //
-// Only the decoder files are copied. Two are changed: state.go, whose clear
-// calls become clearCodes and clearHTrees (compat.go), and decode.go, whose
-// saveErrorCode resets a depleted internal input buffer as SaveErrorCode does
-// in google/brotli's c/dec/decode.c; without it, a valid stream whose last
-// command the source split across reads was rejected as excessive input. The
-// encoder is left out. Update by copying the same files from a newer release
-// and keeping that reset unless upstream has it; the tests here pin the
-// advisory fix, the trailing-input checks and the split final command.
+// Only the decoder files are copied, unchanged except state.go, whose clear
+// calls become clearCodes and clearHTrees (compat.go). The encoder is left
+// out. DecodeAll (decodeall.go, not upstream code) is what the SDK calls: it
+// reads the stream in one piece, avoiding an upstream defect that rejects
+// some valid streams split across source reads. Update by copying the same
+// files from a newer release; the tests here pin the advisory fix, the
+// trailing-input checks and DecodeAll.
 package brotli

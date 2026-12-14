@@ -1,13 +1,11 @@
 package sdk
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"github.com/absmartly/go-sdk/sdk/future"
 	"github.com/absmartly/go-sdk/sdk/internal/brotli"
 	"github.com/go-resty/resty/v2"
-	"io"
 	"net"
 	"net/http"
 	"strings"
@@ -67,9 +65,13 @@ func (e DefaultHttpClient) DefaultHttpClientConfig(config DefaultHttpClientConfi
 }
 
 // Get sends Accept-Encoding: br, gzip and returns the response with its body
-// decoded when the server answered with Content-Encoding gzip or br. An
+// decoded when the server answered with Content-Encoding gzip or br. The
+// response headers are the server's, so Content-Encoding still names the
+// coding Body() was decoded from: do not decode Body() again. An
 // Accept-Encoding in headers replaces it; a br body is then returned as sent,
-// as before 1.5.0, for the caller to decode.
+// as before 1.5.0, for the caller to decode. A gzip body that does not
+// decode fails the request with resty's decode error, whatever the status, as
+// in earlier releases; a br body that does not decode fails only a 2xx.
 func (e DefaultHttpClient) Get(url string, query map[string]string, headers map[string]string) *future.Future {
 
 	fut := future.Call(func() (future.Value, error) {
@@ -96,14 +98,12 @@ func decodeBrotli(response *resty.Response) error {
 		!strings.EqualFold(response.Header().Get("Content-Encoding"), "br") {
 		return nil
 	}
-	var decoded, err = io.ReadAll(brotli.NewReader(bytes.NewReader(response.Body())))
-	if err != nil {
-		if response.IsSuccess() {
-			return err
-		}
-		return nil
+	var decoded, err = brotli.DecodeAll(response.Body())
+	if err == nil {
+		response.SetBody(decoded)
+	} else if response.IsSuccess() {
+		return err
 	}
-	response.SetBody(decoded)
 	return nil
 }
 

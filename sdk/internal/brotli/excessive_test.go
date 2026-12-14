@@ -55,25 +55,28 @@ func TestDecodeWithTrailingBytes(t *testing.T) {
 	}
 }
 
-// A valid stream whose last command is read through the internal buffer (the
-// source split it mid-command) decodes at every split, and still fails with a
-// trailing byte. The stream is one last metablock "aa": command 407 inserts
-// two literals of a one-symbol code and carries 24 copy-length extra bits.
-func TestDecodeSplitFinalCommand(t *testing.T) {
+// A valid stream whose last command upstream's Reader reads through its
+// internal buffer, when the source splits it, is rejected as excessive input
+// (upstream v1.2.8, kept as copied). DecodeAll reads it in one piece, so it
+// decodes, and still rejects a trailing byte. The stream is one last
+// metablock "aa": command 407 inserts two literals of a one-symbol code and
+// carries 24 copy-length extra bits.
+func TestDecodeAllSplitFinalCommand(t *testing.T) {
 	var stream = "\x22\x00\x00\x00\x44\x58\x5c\x16\x80\x15\x8d\x04"
-	for cut := 0; cut <= len(stream); cut++ {
-		var source = &splitReader{parts: []string{stream[:cut], stream[cut:]}}
-		var got, err = io.ReadAll(NewReader(source))
-		if err != nil || string(got) != "aa" {
-			t.Errorf("split at %d: %q, %v", cut, got, err)
-		}
-	}
-	var got, err = io.ReadAll(NewReader(&oneByteReader{data: stream}))
+	var got, err = DecodeAll([]byte(stream))
 	if err != nil || string(got) != "aa" {
-		t.Errorf("byte at a time: %q, %v", got, err)
+		t.Errorf("DecodeAll: %q, %v", got, err)
 	}
-	if _, err = io.ReadAll(NewReader(&oneByteReader{data: stream + "x"})); err != errExcessiveInput {
-		t.Errorf("with a trailing byte: %v, want excessive input", err)
+	if _, err = DecodeAll([]byte(stream + "x")); err != errExcessiveInput {
+		t.Errorf("DecodeAll with a trailing byte: %v, want excessive input", err)
+	}
+	if _, err = DecodeAll(nil); err == nil {
+		t.Error("DecodeAll of no input: no error")
+	}
+	// The upstream defect DecodeAll avoids: the same stream split at byte 10.
+	var source = &splitReader{parts: []string{stream[:10], stream[10:]}}
+	if _, err = io.ReadAll(NewReader(source)); err != errExcessiveInput {
+		t.Logf("split Reader no longer rejects the stream (%v): upstream may have fixed it", err)
 	}
 }
 

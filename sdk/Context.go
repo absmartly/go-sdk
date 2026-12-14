@@ -121,9 +121,7 @@ type contextState struct {
 	// logger waiting for itself, so it returns at once.
 	readyDeliverer_ *uint64
 
-	// readyError_ holds a readyErrorValue with the error SetDataFailed was
-	// given, which ReadyError returns. It is never cleared: a failed
-	// context stays failed.
+	// readyError_ is never cleared: a failed context stays failed.
 	readyError_ atomic.Value
 
 	// loggers_ records the goroutines that are inside an event logger call
@@ -986,7 +984,7 @@ type readyErrorValue struct{ err error }
 // while the data is loading or after it loaded. As readyError() in the
 // JavaScript and Java SDKs. Like IsFailed, it is kept after a Refresh.
 func (c *Context) ReadyError() error {
-	if value, ok := c.live().state().readyError_.Load().(readyErrorValue); ok {
+	if value, ok := c.state().readyError_.Load().(readyErrorValue); ok {
 		return value.err
 	}
 	return nil
