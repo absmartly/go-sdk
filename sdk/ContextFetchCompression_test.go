@@ -142,6 +142,20 @@ func TestDefaultHttpClientGetPreservesGzipMetadata(t *testing.T) {
 	}
 }
 
+func TestDefaultHttpClientGetPreservesPartialBrotliResponse(t *testing.T) {
+	var partial = brotliBytes(t, compressedContextBody)[:8]
+	var server = newContextServer(t, http.StatusPartialContent, "br", partial)
+	var client = CreateDefaultHttpClient()
+	var value, err = client.Get(server.URL, nil, map[string]string{"Range": "bytes=0-7"}).Get(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var response = value.(*resty.Response)
+	assertAny(http.StatusPartialContent, response.StatusCode(), t)
+	assertAny(partial, response.Body(), t)
+	assertAny([]string{""}, server.acceptEncodings(), t)
+}
+
 func TestGetContextDataDecodesBrotli(t *testing.T) {
 	// Content-Encoding values are case-insensitive.
 	for _, encoding := range []string{"br", "BR"} {

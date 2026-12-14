@@ -64,7 +64,7 @@ func (e DefaultHttpClient) DefaultHttpClientConfig(config DefaultHttpClientConfi
 	})
 }
 
-// Get sends Accept-Encoding: br, gzip and returns the response with its body
+// Get sends Accept-Encoding: br, gzip on non-range requests and returns the response with its body
 // decoded when the server answered with Content-Encoding gzip or br. The
 // response headers normally retain the server's Content-Encoding even after
 // decoding. When Go would previously have negotiated and decoded gzip itself,
@@ -78,7 +78,7 @@ func (e DefaultHttpClient) Get(url string, query map[string]string, headers map[
 
 	fut := future.Call(func() (future.Value, error) {
 		var request = e.httpClient_.R().SetQueryParams(query).SetHeaders(headers)
-		var ownEncoding = len(request.Header.Values("Accept-Encoding")) == 0
+		var ownEncoding = len(request.Header.Values("Accept-Encoding")) == 0 && request.Header.Get("Range") == ""
 		if ownEncoding {
 			request.SetHeader("Accept-Encoding", contextAcceptEncoding)
 		}
@@ -90,7 +90,7 @@ func (e DefaultHttpClient) Get(url string, query map[string]string, headers map[
 		// let Go negotiate gzip (except for range requests). Resty now
 		// does the decoding, but callers still get the same metadata.
 		if transport, transportErr := e.httpClient_.Transport(); transportErr == nil &&
-			!transport.DisableCompression && request.Header.Get("Range") == "" &&
+			!transport.DisableCompression &&
 			response != nil && response.RawResponse != nil &&
 			strings.EqualFold(response.Header().Get("Content-Encoding"), "gzip") {
 			raw := response.RawResponse
