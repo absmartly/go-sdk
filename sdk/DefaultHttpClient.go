@@ -64,13 +64,13 @@ func (e DefaultHttpClient) DefaultHttpClientConfig(config DefaultHttpClientConfi
 	})
 }
 
-// Get sends Accept-Encoding: br, gzip on non-range requests and returns the response with its body
-// decoded when the server answered with Content-Encoding gzip or br. The
+// Get sends Accept-Encoding: br, gzip on non-range requests and decodes
+// gzip and Brotli response bodies. The
 // response headers normally retain the server's Content-Encoding even after
 // decoding. When Go would previously have negotiated and decoded gzip itself,
 // Get preserves Go's metadata instead: Uncompressed is true and the encoding
-// and length headers are removed. An
-// Accept-Encoding in headers replaces it; a br body is then returned as sent,
+// and length headers are removed. An Accept-Encoding in headers replaces the
+// default; a br body is then returned as sent,
 // as before 1.5.0, for the caller to decode. A gzip body that does not
 // decode fails the request with resty's decode error, whatever the status, as
 // in earlier releases; a br body that does not decode fails only a 2xx.
@@ -91,7 +91,7 @@ func (e DefaultHttpClient) Get(url string, query map[string]string, headers map[
 		// does the decoding, but callers still get the same metadata.
 		if transport, transportErr := e.httpClient_.Transport(); transportErr == nil &&
 			!transport.DisableCompression &&
-			response != nil && response.RawResponse != nil &&
+			response != nil && response.RawResponse != nil && response.RawResponse.ContentLength != 0 &&
 			strings.EqualFold(response.Header().Get("Content-Encoding"), "gzip") {
 			raw := response.RawResponse
 			raw.Header.Del("Content-Encoding")
@@ -106,8 +106,8 @@ func (e DefaultHttpClient) Get(url string, query map[string]string, headers map[
 
 // decodeBrotli replaces a br response body with its decoded bytes. Resty has
 // already read the body, and decoded it when it was gzip. A body that does
-// not decode fails a 2xx response; an error response keeps its raw body, so
-// its status is what the caller reports.
+// not decode fails a 2xx response with a body; on an error status it is left
+// as received, so the caller can still report the status.
 func decodeBrotli(response *resty.Response) error {
 	if response == nil || response.RawResponse == nil ||
 		response.StatusCode() == http.StatusNoContent || response.StatusCode() == http.StatusResetContent ||

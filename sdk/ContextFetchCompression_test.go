@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -119,7 +120,8 @@ func TestDefaultHttpClientGetPreservesGzipMetadata(t *testing.T) {
 		{name: "range", headers: map[string]string{"Range": "bytes=0-100"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var server = newContextServer(t, http.StatusOK, "gzip", gzipBytes(t, compressedContextBody))
+			var compressed = gzipBytes(t, compressedContextBody)
+			var server = newContextServer(t, http.StatusOK, "gzip", compressed)
 			var client = CreateDefaultHttpClient()
 			if tc.configured {
 				client.DefaultHttpClientConfig(CreateDefaultHttpClientConfig())
@@ -137,9 +139,34 @@ func TestDefaultHttpClientGetPreservesGzipMetadata(t *testing.T) {
 				assertAny(int64(-1), response.RawResponse.ContentLength, t)
 			} else {
 				assertAny("gzip", response.Header().Get("Content-Encoding"), t)
+				assertAny(strconv.Itoa(len(compressed)), response.Header().Get("Content-Length"), t)
+				assertAny(int64(len(compressed)), response.RawResponse.ContentLength, t)
 			}
 		})
 	}
+}
+
+func TestDefaultHttpClientGetPreservesNotModifiedEncoding(t *testing.T) {
+	var server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") != `"cached"` {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Encoding", "gzip")
+		w.WriteHeader(http.StatusNotModified)
+	}))
+	defer server.Close()
+	var client = CreateDefaultHttpClient()
+	var value, err = client.Get(server.URL, nil, map[string]string{"If-None-Match": `"cached"`}).Get(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var response = value.(*resty.Response)
+	assertAny(http.StatusNotModified, response.StatusCode(), t)
+	assertAny(0, len(response.Body()), t)
+	assertAny("gzip", response.Header().Get("Content-Encoding"), t)
+	assertAny(false, response.RawResponse.Uncompressed, t)
+	assertAny(int64(0), response.RawResponse.ContentLength, t)
 }
 
 func TestDefaultHttpClientGetPreservesPartialBrotliResponse(t *testing.T) {

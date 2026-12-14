@@ -208,6 +208,32 @@ func TestReadyErrorNilAfterFailedRefreshOfLoadedContext(t *testing.T) {
 	assertAny(nil, context.ReadyError(), t)
 }
 
+func TestReadyErrorSurvivesLaterSetDataFailed(t *testing.T) {
+	setUp()
+	var config = CreateDefaultContextConfig()
+	config.Units_ = units
+	var initial = errors.New("initial failure")
+	var failed, done = future.New()
+	done(nil, initial)
+	for _, tc := range []struct {
+		name string
+		load *future.Future
+		want error
+	}{
+		{name: "successful load", load: dataFutureReady},
+		{name: "failed load", load: failed, want: initial},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var ctx = CreateTestContext(config, tc.load)
+			ctx.SetDataFailed(errors.New("later failure"))
+			assertAny(true, ctx.IsFailed(), t)
+			if got := ctx.ReadyError(); got != tc.want {
+				t.Fatalf("ReadyError() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestReadyErrorOnLiteralContext(t *testing.T) {
 	var ready, failed = &atomic.Value{}, &atomic.Value{}
 	ready.Store(false)

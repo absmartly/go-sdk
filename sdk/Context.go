@@ -4603,8 +4603,10 @@ func (c *Context) SetDataFailed(err error) {
 	st.indexVariables_ = map[string][]ExperimentVariables{}
 	c.IndexVariables_ = map[interface{}]interface{}{}
 	c.Data_ = jsonmodels.ContextData{}
-	// Before Failed_, so a reader that sees IsFailed sees the error too.
-	st.readyError_.Store(readyErrorValue{err})
+	// Record only the initial readiness transition, before publishing Failed_.
+	if c.Ready_.Load() != true {
+		st.readyError_.Store(readyErrorValue{err})
+	}
 	c.Ready_.Store(true)
 	c.Failed_.Store(true)
 	c.DataLock.Unlock()
