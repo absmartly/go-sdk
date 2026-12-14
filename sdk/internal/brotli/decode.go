@@ -72,6 +72,12 @@ var kCodeLengthPrefixValue = [16]byte{0, 4, 3, 2, 0, 4, 3, 1, 0, 4, 3, 2, 0, 4, 
 /* Saves error code and converts it to BrotliDecoderResult. */
 func saveErrorCode(s *Reader, e int) int {
 	s.error_code = int(e)
+	if s.buffer_length != 0 && s.br.byte_pos == s.br.input_len {
+		/* If internal buffer is depleted at last, reset it (as SaveErrorCode in
+		   google/brotli c/dec/decode.c), so a stream whose last read used it is
+		   not taken for one with excessive input. */
+		s.buffer_length = 0
+	}
 	switch e {
 	case decoderSuccess:
 		return decoderResultSuccess
