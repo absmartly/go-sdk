@@ -49,16 +49,14 @@ func brotliBytes(t *testing.T, body string) []byte {
 type contextServer struct {
 	*httptest.Server
 	mu       sync.Mutex
-	accepted []string
-	values   [][]string // each request's Accept-Encoding values, nil when absent
+	accepted [][]string // each request's Accept-Encoding values, nil when absent
 }
 
 func newContextServer(t *testing.T, status int, encoding string, body []byte) *contextServer {
 	var server = &contextServer{}
 	server.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		server.mu.Lock()
-		server.accepted = append(server.accepted, r.Header.Get("Accept-Encoding"))
-		server.values = append(server.values, r.Header.Values("Accept-Encoding"))
+		server.accepted = append(server.accepted, r.Header.Values("Accept-Encoding"))
 		server.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		if encoding != "" {
@@ -71,16 +69,10 @@ func newContextServer(t *testing.T, status int, encoding string, body []byte) *c
 	return server
 }
 
-func (s *contextServer) acceptEncodings() []string {
+func (s *contextServer) acceptEncodings() [][]string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return append([]string(nil), s.accepted...)
-}
-
-func (s *contextServer) acceptEncodingValues() [][]string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return append([][]string(nil), s.values...)
+	return append([][]string(nil), s.accepted...)
 }
 
 func fetchContextData(t *testing.T, server *contextServer) (interface{}, error) {
@@ -106,7 +98,7 @@ func TestGetContextDataAdvertisesGzipAndBrotli(t *testing.T) {
 	var server = newContextServer(t, http.StatusOK, "", []byte(compressedContextBody))
 	var value, err = fetchContextData(t, server)
 	wantCompressedContext(t, value, err)
-	assertAny([]string{"br, gzip"}, server.acceptEncodings(), t)
+	assertAny([][]string{{"br, gzip"}}, server.acceptEncodings(), t)
 }
 
 func TestGetContextDataDecodesGzip(t *testing.T) {
@@ -159,7 +151,7 @@ func TestDefaultHttpClientGetPreservesPartialBrotliResponse(t *testing.T) {
 	var response = value.(*resty.Response)
 	assertAny(http.StatusPartialContent, response.StatusCode(), t)
 	assertAny(partial, response.Body(), t)
-	assertAny([]string{""}, server.acceptEncodings(), t)
+	assertAny([][]string{nil}, server.acceptEncodings(), t)
 }
 
 func TestDefaultHttpClientGetSkipsBrotliOnBodylessStatus(t *testing.T) {
@@ -252,7 +244,7 @@ func TestPublishSendsNoAcceptEncoding(t *testing.T) {
 		Environment_: "dev"}
 	var _, err = CreateDefaultClient(config).Publish(jsonmodels.PublishEvent{}).Get(context.Background())
 	assertAny(nil, err, t)
-	assertAny([]string{""}, server.acceptEncodings(), t)
+	assertAny([][]string{nil}, server.acceptEncodings(), t)
 }
 
 func TestDefaultHttpClientGetKeepsCallerAcceptEncoding(t *testing.T) {
@@ -263,7 +255,7 @@ func TestDefaultHttpClientGetKeepsCallerAcceptEncoding(t *testing.T) {
 		Get(context.Background())
 	assertAny(nil, err, t)
 	assertAny(compressedContextBody, string(value.(*resty.Response).Body()), t)
-	assertAny([]string{"identity"}, server.acceptEncodings(), t)
+	assertAny([][]string{{"identity"}}, server.acceptEncodings(), t)
 }
 
 // A caller that sets Accept-Encoding itself, with any value or key case and
@@ -283,7 +275,7 @@ func TestDefaultHttpClientGetLeavesCallerBrotliEncoded(t *testing.T) {
 		var value, err = httpClient.Get(server.URL, nil, header).Get(context.Background())
 		assertAny(nil, err, t)
 		for _, sent := range header {
-			assertAny([][]string{{sent}}, server.acceptEncodingValues(), t)
+			assertAny([][]string{{sent}}, server.acceptEncodings(), t)
 		}
 		if got := value.(*resty.Response).Body(); !bytes.Equal(got, encoded) {
 			t.Errorf("Accept-Encoding %v: body %q, want the br body as sent", header, got)
