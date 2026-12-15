@@ -267,6 +267,7 @@ func TestDefaultHttpClientGetLeavesCallerBrotliEncoded(t *testing.T) {
 		{"Accept-Encoding": "br"},
 		{"Accept-Encoding": "br, gzip"},
 		{"accept-encoding": "br, gzip"},
+		{"Accept-Encoding": ""},
 	} {
 		var server = newContextServer(t, http.StatusOK, "br", encoded)
 		var httpClient = CreateDefaultHttpClient()
