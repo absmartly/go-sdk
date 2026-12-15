@@ -63,7 +63,23 @@ func TestDecodeWithTrailingBytes(t *testing.T) {
 // carries 24 copy-length extra bits.
 func TestDecodeAllSplitFinalCommand(t *testing.T) {
 	var stream = "\x22\x00\x00\x00\x44\x58\x5c\x16\x80\x15\x8d\x04"
-	var got, err = DecodeAll([]byte(stream))
+	type result struct {
+		got []byte
+		err error
+	}
+	var decoded = make(chan result, 1)
+	go func() {
+		var got, err = DecodeAll([]byte(stream))
+		decoded <- result{got, err}
+	}()
+	var got []byte
+	var err error
+	select {
+	case r := <-decoded:
+		got, err = r.got, r.err
+	case <-time.After(10 * time.Second):
+		t.Fatal("DecodeAll did not return")
+	}
 	if err != nil || string(got) != "aa" {
 		t.Errorf("DecodeAll: %q, %v", got, err)
 	}

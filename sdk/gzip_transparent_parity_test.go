@@ -53,6 +53,12 @@ func TestDefaultHttpClientGetGzipWireMatrix(t *testing.T) {
 		{name: "304 flushed", status: http.StatusNotModified, encoding: "gzip", flush: true},
 		{name: "304 GZIP flushed", status: http.StatusNotModified, encoding: "GZIP", flush: true},
 		{name: "304 with length", status: http.StatusNotModified, encoding: "gzip", contentLength: "1234"},
+		{name: "304 with length flushed", status: http.StatusNotModified, encoding: "gzip", contentLength: "1234", flush: true},
+		{name: "200 length 100 no body", status: http.StatusOK, encoding: "gzip", contentLength: "100"},
+		{name: "200 cut in gzip header", status: http.StatusOK, encoding: "gzip", contentLength: "5", body: compressed[:5]},
+		{name: "200 cut after gzip header", status: http.StatusOK, encoding: "gzip", contentLength: "11", body: compressed[:11]},
+		{name: "200 chunked cut in gzip header", status: http.StatusOK, encoding: "gzip", flush: true, body: compressed[:5]},
+		{name: "200 truncated body", status: http.StatusOK, encoding: "gzip", contentLength: strconv.Itoa(len(compressed) - 6), body: compressed[:len(compressed)-6]},
 	}
 	for _, http2 := range []bool{false, true} {
 		for _, tc := range cases {
