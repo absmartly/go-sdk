@@ -63,30 +63,14 @@ func TestDecodeWithTrailingBytes(t *testing.T) {
 // carries 24 copy-length extra bits.
 func TestDecodeAllSplitFinalCommand(t *testing.T) {
 	var stream = "\x22\x00\x00\x00\x44\x58\x5c\x16\x80\x15\x8d\x04"
-	type result struct {
-		got []byte
-		err error
-	}
-	var decoded = make(chan result, 1)
-	go func() {
-		var got, err = DecodeAll([]byte(stream))
-		decoded <- result{got, err}
-	}()
-	var got []byte
-	var err error
-	select {
-	case r := <-decoded:
-		got, err = r.got, r.err
-	case <-time.After(10 * time.Second):
-		t.Fatal("DecodeAll did not return")
-	}
+	var got, err = decodeAllWithin(t, []byte(stream))
 	if err != nil || string(got) != "aa" {
 		t.Errorf("DecodeAll: %q, %v", got, err)
 	}
-	if _, err = DecodeAll([]byte(stream + "x")); err != errExcessiveInput {
+	if _, err = decodeAllWithin(t, []byte(stream + "x")); err != errExcessiveInput {
 		t.Errorf("DecodeAll with a trailing byte: %v, want excessive input", err)
 	}
-	if _, err = DecodeAll(nil); err == nil {
+	if _, err = decodeAllWithin(t, nil); err == nil {
 		t.Error("DecodeAll of no input: no error")
 	}
 	// The upstream defect DecodeAll avoids: the same stream split at byte 10.
@@ -117,7 +101,7 @@ func (r *splitReader) Read(p []byte) (int, error) {
 func TestDecodeAllLeavesInputAndRejectsTruncation(t *testing.T) {
 	var valid = []byte{0x0b, 0x08, 0x80, 0x68, 0x65, 0x6c, 0x6c, 0x6f, 0x20, 0x68, 0x65, 0x6c, 0x6c, 0x6f, 0x20, 0x68, 0x65, 0x6c, 0x6c, 0x6f, 0x03}
 	var input = append([]byte(nil), valid...)
-	var got, err = DecodeAll(input)
+	var got, err = decodeAllWithin(t, input)
 	if err != nil || string(got) != "hello hello hello" {
 		t.Fatalf("DecodeAll = %q, %v", got, err)
 	}
@@ -125,8 +109,29 @@ func TestDecodeAllLeavesInputAndRejectsTruncation(t *testing.T) {
 		t.Fatalf("DecodeAll changed its input to %x", input)
 	}
 	for n := 0; n < len(valid); n++ {
-		if _, err = DecodeAll(valid[:n]); err == nil {
+		if _, err = decodeAllWithin(t, valid[:n]); err == nil {
 			t.Fatalf("DecodeAll of the first %d bytes succeeded", n)
 		}
+	}
+}
+
+// decodeAllWithin is DecodeAll, failing the test if it does not return.
+func decodeAllWithin(t *testing.T, data []byte) ([]byte, error) {
+	t.Helper()
+	type result struct {
+		got []byte
+		err error
+	}
+	var decoded = make(chan result, 1)
+	go func() {
+		var got, err = DecodeAll(data)
+		decoded <- result{got, err}
+	}()
+	select {
+	case r := <-decoded:
+		return r.got, r.err
+	case <-time.After(10 * time.Second):
+		t.Fatal("DecodeAll did not return")
+		return nil, nil
 	}
 }

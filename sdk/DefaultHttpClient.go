@@ -111,15 +111,18 @@ func (e DefaultHttpClient) Get(url string, query map[string]string, headers map[
 }
 
 // goDecodedGzip reports whether Go's transport, negotiating gzip itself, would
-// have decoded this response, which it does when the response frames a body:
-// a length other than 0, except an HTTP/2 stream that ended with its headers
-// despite a declared length, which gets http2missingBody and was returned
-// undecoded.
+// have decoded this response. Over HTTP/1 it decoded a body of any length but
+// 0; over HTTP/2 a stream left open after the headers, whatever length they
+// declared, which is the one case that gets an http2transportResponseBody.
 func goDecodedGzip(response *resty.Response) bool {
 	var raw = response.RawResponse
-	return raw.ContentLength != 0 &&
-		transportDecodesGzip(raw.Header.Get("Content-Encoding"), raw.ProtoMajor) &&
-		reflect.TypeOf(raw.Body).String() != "http.http2missingBody"
+	if !transportDecodesGzip(raw.Header.Get("Content-Encoding"), raw.ProtoMajor) {
+		return false
+	}
+	if raw.ProtoMajor == 2 {
+		return reflect.TypeOf(raw.Body).String() == "http.http2transportResponseBody"
+	}
+	return raw.ContentLength != 0
 }
 
 // decodeBrotli replaces a br response body with its decoded bytes. Resty has

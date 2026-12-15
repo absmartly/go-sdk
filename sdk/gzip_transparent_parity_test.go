@@ -49,6 +49,7 @@ func TestDefaultHttpClientGetGzipWireMatrix(t *testing.T) {
 		{name: "502 corrupt", status: http.StatusBadGateway, encoding: "gzip", contentLength: "15", body: []byte("not gzip at all")},
 		{name: "200 empty chunked", status: http.StatusOK, encoding: "gzip", flush: true},
 		{name: "200 length 0", status: http.StatusOK, encoding: "gzip", contentLength: "0"},
+		{name: "200 length 0 flushed", status: http.StatusOK, encoding: "gzip", contentLength: "0", flush: true},
 		{name: "304", status: http.StatusNotModified, encoding: "gzip"},
 		{name: "304 flushed", status: http.StatusNotModified, encoding: "gzip", flush: true},
 		{name: "304 GZIP flushed", status: http.StatusNotModified, encoding: "GZIP", flush: true},
