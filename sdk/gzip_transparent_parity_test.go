@@ -18,7 +18,7 @@ type gzipWireCase struct {
 	contentLength string
 	flush         bool
 	body          []byte
-	wantSuccess   bool // fails the row on any error, as for a valid revalidation
+	wantSuccess   bool
 }
 
 // TestDefaultHttpClientGetGzipWireMatrix compares the unconfigured client's

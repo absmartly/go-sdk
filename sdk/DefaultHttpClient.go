@@ -131,8 +131,9 @@ func goDecodedGzip(response *resty.Response) bool {
 // has read it, so Size() still reports the encoded size (for gzip, which resty
 // decodes while reading, it is the decoded size). A br body that does not
 // decode is not retried, unlike a gzip one, which fails inside resty's request
-// and so goes through its retries: it fails a 2xx response, and on an error
-// status it is left as received, so the caller can still report the status.
+// and so goes through its retries when retries are enabled: it fails a 2xx
+// response, and on an error status it is left as received, so the caller can
+// still report the status.
 func decodeBrotli(response *resty.Response) error {
 	if response == nil || response.RawResponse == nil ||
 		response.StatusCode() == http.StatusNoContent || response.StatusCode() == http.StatusResetContent ||

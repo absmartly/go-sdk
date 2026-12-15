@@ -982,9 +982,10 @@ type readyErrorValue struct{ err error }
 // data fail, the one that load's Error event carries, or nil while that load
 // is pending or after it succeeded. As readyError() in the JavaScript and Java
 // SDKs. A Refresh or a SetDataFailed call does not change it, except on a
-// manually initialized Context literal, which has no initial load: there the
-// first SetDataFailed sets it. Copies of such a literal share the error only
-// if they share the private state (for example, through an initialized
+// manually initialized Context literal, which has no initial load: there a
+// SetDataFailed that first makes it ready sets it, and one after SetData
+// already made it ready does not. Copies of such a literal share the error
+// only if they share the private state (for example, through an initialized
 // Assigners_ map).
 func (c *Context) ReadyError() error {
 	if value, ok := c.state().readyError_.Load().(readyErrorValue); ok {

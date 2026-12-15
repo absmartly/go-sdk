@@ -50,6 +50,7 @@ type contextServer struct {
 	*httptest.Server
 	mu       sync.Mutex
 	accepted []string
+	values   [][]string // each request's Accept-Encoding values, nil when absent
 }
 
 func newContextServer(t *testing.T, status int, encoding string, body []byte) *contextServer {
@@ -57,6 +58,7 @@ func newContextServer(t *testing.T, status int, encoding string, body []byte) *c
 	server.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		server.mu.Lock()
 		server.accepted = append(server.accepted, r.Header.Get("Accept-Encoding"))
+		server.values = append(server.values, r.Header.Values("Accept-Encoding"))
 		server.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		if encoding != "" {
@@ -73,6 +75,12 @@ func (s *contextServer) acceptEncodings() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]string(nil), s.accepted...)
+}
+
+func (s *contextServer) acceptEncodingValues() [][]string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([][]string(nil), s.values...)
 }
 
 func fetchContextData(t *testing.T, server *contextServer) (interface{}, error) {
@@ -275,7 +283,7 @@ func TestDefaultHttpClientGetLeavesCallerBrotliEncoded(t *testing.T) {
 		var value, err = httpClient.Get(server.URL, nil, header).Get(context.Background())
 		assertAny(nil, err, t)
 		for _, sent := range header {
-			assertAny([]string{sent}, server.acceptEncodings(), t)
+			assertAny([][]string{{sent}}, server.acceptEncodingValues(), t)
 		}
 		if got := value.(*resty.Response).Body(); !bytes.Equal(got, encoded) {
 			t.Errorf("Accept-Encoding %v: body %q, want the br body as sent", header, got)
