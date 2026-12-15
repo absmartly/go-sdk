@@ -265,6 +265,21 @@ func TestReadyErrorKeptWhenRefreshFinishesBeforeFailedLoad(t *testing.T) {
 	}
 }
 
+// A SetDataFailed call while the initial load is pending does not create
+// ReadyError, before or after that load succeeds.
+func TestReadyErrorNotCreatedBySetDataFailedDuringLoad(t *testing.T) {
+	setUp()
+	var config = CreateDefaultContextConfig()
+	config.Units_ = units
+	var pending, done = future.New()
+	var ctx = CreateTestContext(config, pending)
+	ctx.SetDataFailed(errors.New("manual"))
+	assertAny(nil, ctx.ReadyError(), t)
+	done(data, nil)
+	ctx.WaitUntilReady()
+	assertAny(nil, ctx.ReadyError(), t)
+}
+
 func TestReadyErrorOnLiteralContext(t *testing.T) {
 	var ready, failed = &atomic.Value{}, &atomic.Value{}
 	ready.Store(false)
@@ -281,6 +296,10 @@ func TestReadyErrorOnLiteralContext(t *testing.T) {
 	assertAny(true, context.IsFailed(), t)
 	if got := context.ReadyError(); got != loadErr {
 		t.Fatalf("ReadyError() = %v, want %v", got, loadErr)
+	}
+	context.SetDataFailed(errors.New("second failure"))
+	if got := context.ReadyError(); got != loadErr {
+		t.Fatalf("ReadyError() after a second SetDataFailed = %v, want %v", got, loadErr)
 	}
 }
 

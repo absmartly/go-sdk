@@ -3,9 +3,11 @@ package sdk
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"github.com/absmartly/go-sdk/sdk/future"
 	"github.com/absmartly/go-sdk/sdk/internal/brotli"
 	"github.com/go-resty/resty/v2"
+	"io"
 	"net"
 	"net/http"
 	"strings"
@@ -80,11 +82,13 @@ func (e DefaultHttpClient) Get(url string, query map[string]string, headers map[
 			request.SetHeader("Accept-Encoding", contextAcceptEncoding)
 		}
 		var response, err = request.Get(url)
-		if err != nil || !ownEncoding {
+		if !ownEncoding {
 			return response, err
 		}
 		// The unconfigured client used to let Go negotiate gzip: report the
-		// metadata Go's transport gave for the responses it decoded.
+		// metadata Go's transport gave for the responses it decoded, also
+		// when the body then failed to decode. Go read an empty gzip body as
+		// empty, where resty's gzip reader reports io.EOF.
 		if transport, transportErr := e.httpClient_.Transport(); transportErr == nil &&
 			!transport.DisableCompression &&
 			response != nil && response.RawResponse != nil && response.RawResponse.ContentLength != 0 &&
@@ -94,6 +98,12 @@ func (e DefaultHttpClient) Get(url string, query map[string]string, headers map[
 			raw.Header.Del("Content-Length")
 			raw.ContentLength = -1
 			raw.Uncompressed = true
+			if errors.Is(err, io.EOF) && len(response.Body()) == 0 {
+				err = nil
+			}
+		}
+		if err != nil {
+			return response, err
 		}
 		return response, decodeBrotli(response)
 	})
