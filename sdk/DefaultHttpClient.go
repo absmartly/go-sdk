@@ -113,14 +113,16 @@ func (e DefaultHttpClient) Get(url string, query map[string]string, headers map[
 // goDecodedGzip reports whether Go's transport, negotiating gzip itself, would
 // have decoded this response. Over HTTP/1 it decoded a body of any length but
 // 0; over HTTP/2 a stream left open after the headers, whatever length they
-// declared, which is the one case that gets an http2transportResponseBody.
+// declared, which is the one case whose body is Go's transportResponseBody
+// (http.http2transportResponseBody, and http2.transportResponseBody since
+// Go 1.27 moved HTTP/2 into an internal package).
 func goDecodedGzip(response *resty.Response) bool {
 	var raw = response.RawResponse
 	if !transportDecodesGzip(raw.Header.Get("Content-Encoding"), raw.ProtoMajor) {
 		return false
 	}
 	if raw.ProtoMajor == 2 {
-		return reflect.TypeOf(raw.Body).String() == "http.http2transportResponseBody"
+		return strings.HasSuffix(reflect.TypeOf(raw.Body).String(), "transportResponseBody")
 	}
 	return raw.ContentLength != 0
 }

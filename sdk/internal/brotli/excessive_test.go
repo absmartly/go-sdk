@@ -67,7 +67,7 @@ func TestDecodeAllSplitFinalCommand(t *testing.T) {
 	if err != nil || string(got) != "aa" {
 		t.Errorf("DecodeAll: %q, %v", got, err)
 	}
-	if _, err = decodeAllWithin(t, []byte(stream + "x")); err != errExcessiveInput {
+	if _, err = decodeAllWithin(t, []byte(stream+"x")); err != errExcessiveInput {
 		t.Errorf("DecodeAll with a trailing byte: %v, want excessive input", err)
 	}
 	if _, err = decodeAllWithin(t, nil); err == nil {
