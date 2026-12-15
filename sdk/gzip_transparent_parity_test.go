@@ -109,3 +109,24 @@ func TestDefaultHttpClientGetEmptyGzipBodyMatchesGoTransport(t *testing.T) {
 	assertAny(want.Header().Get("Content-Encoding"), got.Header().Get("Content-Encoding"), t)
 	assertAny(want.RawResponse.ContentLength, got.RawResponse.ContentLength, t)
 }
+
+// An HTTP/1 gzip response declaring Content-Length: 0 has no body, so Go's
+// transport left its headers alone.
+func TestDefaultHttpClientGetEmptyLengthGzipMatchesGoTransport(t *testing.T) {
+	var server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Content-Length", "0")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	var want, wantErr = resty.New().R().Get(server.URL)
+	var value, gotErr = CreateDefaultHttpClient().Get(server.URL, nil, nil).Get(context.Background())
+	assertAny(nil, wantErr, t)
+	assertAny(nil, gotErr, t)
+	var got = value.(*resty.Response)
+	assertAny(false, got.RawResponse.Uncompressed, t)
+	assertAny(want.RawResponse.Uncompressed, got.RawResponse.Uncompressed, t)
+	assertAny(want.Header().Get("Content-Encoding"), got.Header().Get("Content-Encoding"), t)
+	assertAny(want.Header().Get("Content-Length"), got.Header().Get("Content-Length"), t)
+	assertAny(want.RawResponse.ContentLength, got.RawResponse.ContentLength, t)
+}

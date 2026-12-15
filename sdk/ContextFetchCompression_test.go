@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/tls"
 	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
@@ -147,26 +148,40 @@ func TestDefaultHttpClientGetPreservesGzipMetadata(t *testing.T) {
 }
 
 func TestDefaultHttpClientGetPreservesNotModifiedEncoding(t *testing.T) {
-	var server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("If-None-Match") != `"cached"` {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		w.Header().Set("Content-Encoding", "gzip")
-		w.WriteHeader(http.StatusNotModified)
-	}))
-	defer server.Close()
-	var client = CreateDefaultHttpClient()
-	var value, err = client.Get(server.URL, nil, map[string]string{"If-None-Match": `"cached"`}).Get(context.Background())
-	if err != nil {
-		t.Fatal(err)
+	for _, tc := range []struct {
+		name          string
+		http2         bool
+		contentLength string
+	}{
+		{name: "http1"},
+		{name: "http2 with Content-Length", http2: true, contentLength: "1234"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var server = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("If-None-Match") != `"cached"` {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				w.Header().Set("Content-Encoding", "gzip")
+				if tc.contentLength != "" {
+					w.Header().Set("Content-Length", tc.contentLength)
+				}
+				w.WriteHeader(http.StatusNotModified)
+			}))
+			server.EnableHTTP2 = tc.http2
+			server.StartTLS()
+			defer server.Close()
+			var client = CreateDefaultHttpClient()
+			client.httpClient_.SetTLSClientConfig(&tls.Config{InsecureSkipVerify: true})
+			var value, _ = client.Get(server.URL, nil, map[string]string{"If-None-Match": `"cached"`}).Get(context.Background())
+			var response = value.(*resty.Response)
+			assertAny(http.StatusNotModified, response.StatusCode(), t)
+			assertAny(0, len(response.Body()), t)
+			assertAny("gzip", response.Header().Get("Content-Encoding"), t)
+			assertAny(tc.contentLength, response.Header().Get("Content-Length"), t)
+			assertAny(false, response.RawResponse.Uncompressed, t)
+		})
 	}
-	var response = value.(*resty.Response)
-	assertAny(http.StatusNotModified, response.StatusCode(), t)
-	assertAny(0, len(response.Body()), t)
-	assertAny("gzip", response.Header().Get("Content-Encoding"), t)
-	assertAny(false, response.RawResponse.Uncompressed, t)
-	assertAny(int64(0), response.RawResponse.ContentLength, t)
 }
 
 func TestDefaultHttpClientGetPreservesPartialBrotliResponse(t *testing.T) {

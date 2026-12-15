@@ -92,6 +92,7 @@ func (e DefaultHttpClient) Get(url string, query map[string]string, headers map[
 		if transport, transportErr := e.httpClient_.Transport(); transportErr == nil &&
 			!transport.DisableCompression &&
 			response != nil && response.RawResponse != nil && response.RawResponse.ContentLength != 0 &&
+			response.StatusCode() != http.StatusNotModified &&
 			transportDecodesGzip(response.Header().Get("Content-Encoding"), response.RawResponse.ProtoMajor) {
 			raw := response.RawResponse
 			raw.Header.Del("Content-Encoding")
