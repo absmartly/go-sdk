@@ -294,8 +294,6 @@ func TestDefaultHttpClientGetDecodesBrotliErrorBody(t *testing.T) {
 	assertAny(compressedContextBody, string(response.Body()), t)
 }
 
-// Publish sends no Accept-Encoding: only the context fetch asks for
-// compression.
 func TestPublishSendsNoAcceptEncoding(t *testing.T) {
 	var server = newContextServer(t, http.StatusOK, "", []byte(`{}`))
 	var config = ClientConfig{Endpoint_: server.URL + "/v1", ApiKey_: "test-api-key", Application_: "website",

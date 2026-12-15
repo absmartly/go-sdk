@@ -5,135 +5,128 @@ import (
 	"crypto/tls"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/go-resty/resty/v2"
 )
 
-// The unconfigured client's gzip metadata matches what a plain resty client
-// on this Go version reports when Go's transport negotiates gzip itself, as
-// CreateDefaultHttpClient did before 1.5.0, over HTTP/1 and HTTP/2.
-func TestDefaultHttpClientGetGzipMetadataMatchesGoTransport(t *testing.T) {
-	var compressed = gzipBytes(t, compressedContextBody)
-	for _, status := range []int{http.StatusOK, http.StatusNotFound} {
-		for _, http2 := range []bool{false, true} {
-			for _, encoding := range []string{"gzip", "GZIP"} {
-				t.Run(strconv.Itoa(status)+"/"+strconv.FormatBool(http2)+"/"+encoding, func(t *testing.T) {
-					var server = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-						w.Header().Set("Content-Encoding", encoding)
-						w.Header().Set("Content-Length", strconv.Itoa(len(compressed)))
-						w.WriteHeader(status)
-						_, _ = w.Write(compressed)
-					}))
-					server.EnableHTTP2 = http2
-					server.StartTLS()
-					defer server.Close()
-					var tlsConfig = &tls.Config{InsecureSkipVerify: true}
-
-					var plain = resty.New().SetTLSClientConfig(tlsConfig)
-					var want, err = plain.R().Get(server.URL)
-					if err != nil {
-						t.Fatal(err)
-					}
-					var client = CreateDefaultHttpClient()
-					client.httpClient_.SetTLSClientConfig(tlsConfig)
-					value, err := client.Get(server.URL, nil, nil).Get(context.Background())
-					if err != nil {
-						t.Fatal(err)
-					}
-					var got = value.(*resty.Response)
-					assertAny(want.RawResponse.ProtoMajor, got.RawResponse.ProtoMajor, t)
-					assertAny(string(want.Body()), string(got.Body()), t)
-					assertAny(want.RawResponse.Uncompressed, got.RawResponse.Uncompressed, t)
-					assertAny(want.Header().Get("Content-Encoding"), got.Header().Get("Content-Encoding"), t)
-					assertAny(want.Header().Get("Content-Length"), got.Header().Get("Content-Length"), t)
-					assertAny(want.RawResponse.ContentLength, got.RawResponse.ContentLength, t)
-					assertAny(status, got.StatusCode(), t)
-					for _, key := range []string{"Content-Encoding", "Content-Length"} {
-						var _, wantKey = want.Header()[key]
-						var _, gotKey = got.Header()[key]
-						assertAny(wantKey, gotKey, t)
-					}
-				})
-			}
-		}
-	}
+type gzipWireCase struct {
+	name          string
+	status        int
+	encoding      string
+	contentLength string // sent as Content-Length when not empty
+	flush         bool   // flush the headers before ending the response
+	body          []byte
 }
 
-// A gzip body that does not decode fails with resty's error and, as with Go's
-// own transport, the metadata of a response Go would have decoded.
-func TestDefaultHttpClientGetUndecodableGzipMetadataMatchesGoTransport(t *testing.T) {
-	var corrupt = []byte("not gzip at all")
-	for _, status := range []int{http.StatusOK, http.StatusBadGateway} {
-		for _, http2 := range []bool{false, true} {
-			t.Run(strconv.Itoa(status)+"/"+strconv.FormatBool(http2), func(t *testing.T) {
+// goTransportDecodes is Go's own rule for which gzip responses it decodes
+// when it negotiated gzip: case-insensitive, except over HTTP/2 before Go
+// 1.18, which matched only "gzip".
+func goTransportDecodes(encoding string, http2 bool) bool {
+	if http2 && strings.HasPrefix(runtime.Version()+".", "go1.17.") {
+		return encoding == "gzip"
+	}
+	return strings.EqualFold(encoding, "gzip")
+}
+
+// TestDefaultHttpClientGetGzipWireMatrix compares the unconfigured client's
+// conditional GET with a plain resty client on the same Go version, which lets
+// Go's transport negotiate gzip as CreateDefaultHttpClient did before 1.5.0:
+// same status, error, body and metadata (encoding and length headers and
+// their presence, ContentLength, Uncompressed), over the HTTP version each
+// subtest asserts was negotiated.
+func TestDefaultHttpClientGetGzipWireMatrix(t *testing.T) {
+	var compressed = gzipBytes(t, compressedContextBody)
+	var cases = []gzipWireCase{
+		{name: "200 gzip", status: http.StatusOK, encoding: "gzip", contentLength: strconv.Itoa(len(compressed)), body: compressed},
+		{name: "200 GZIP", status: http.StatusOK, encoding: "GZIP", contentLength: strconv.Itoa(len(compressed)), body: compressed},
+		{name: "404 gzip", status: http.StatusNotFound, encoding: "gzip", contentLength: strconv.Itoa(len(compressed)), body: compressed},
+		{name: "404 Gzip", status: http.StatusNotFound, encoding: "Gzip", contentLength: strconv.Itoa(len(compressed)), body: compressed},
+		{name: "200 corrupt", status: http.StatusOK, encoding: "gzip", contentLength: "15", body: []byte("not gzip at all")},
+		{name: "502 corrupt", status: http.StatusBadGateway, encoding: "gzip", contentLength: "15", body: []byte("not gzip at all")},
+		{name: "200 empty chunked", status: http.StatusOK, encoding: "gzip", flush: true},
+		{name: "200 length 0", status: http.StatusOK, encoding: "gzip", contentLength: "0"},
+		{name: "304", status: http.StatusNotModified, encoding: "gzip"},
+		{name: "304 flushed", status: http.StatusNotModified, encoding: "gzip", flush: true},
+		{name: "304 GZIP flushed", status: http.StatusNotModified, encoding: "GZIP", flush: true},
+		{name: "304 with length", status: http.StatusNotModified, encoding: "gzip", contentLength: "1234"},
+	}
+	for _, http2 := range []bool{false, true} {
+		for _, tc := range cases {
+			tc := tc
+			t.Run("h"+strconv.FormatBool(http2)+"/"+tc.name, func(t *testing.T) {
 				var server = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					w.Header().Set("Content-Encoding", "gzip")
-					w.Header().Set("Content-Length", strconv.Itoa(len(corrupt)))
-					w.WriteHeader(status)
-					_, _ = w.Write(corrupt)
+					if r.Header.Get("If-None-Match") != `"cached"` {
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					w.Header().Set("Content-Encoding", tc.encoding)
+					if tc.contentLength != "" {
+						w.Header().Set("Content-Length", tc.contentLength)
+					}
+					w.WriteHeader(tc.status)
+					if tc.flush {
+						w.(http.Flusher).Flush()
+					}
+					_, _ = w.Write(tc.body)
 				}))
 				server.EnableHTTP2 = http2
 				server.StartTLS()
 				defer server.Close()
 				var tlsConfig = &tls.Config{InsecureSkipVerify: true}
+				var conditional = map[string]string{"If-None-Match": `"cached"`}
 
-				var want, wantErr = resty.New().SetTLSClientConfig(tlsConfig).R().Get(server.URL)
+				var want, wantErr = resty.New().SetTLSClientConfig(tlsConfig).R().SetHeaders(conditional).Get(server.URL)
 				var client = CreateDefaultHttpClient()
 				client.httpClient_.SetTLSClientConfig(tlsConfig)
-				var value, gotErr = client.Get(server.URL, nil, nil).Get(context.Background())
-				if wantErr == nil || gotErr == nil {
-					t.Fatalf("errors: plain %v, SDK %v; want both to fail", wantErr, gotErr)
-				}
-				assertAny(wantErr.Error(), gotErr.Error(), t)
+				var value, gotErr = client.Get(server.URL, nil, conditional).Get(context.Background())
 				var got = value.(*resty.Response)
+
+				var proto = 1
+				if http2 {
+					proto = 2
+				}
+				assertAny(proto, want.RawResponse.ProtoMajor, t)
+				assertAny(proto, got.RawResponse.ProtoMajor, t)
+				assertAny(tc.status, got.StatusCode(), t)
+				if (wantErr == nil) != (gotErr == nil) || (wantErr != nil && wantErr.Error() != gotErr.Error()) {
+					t.Fatalf("error = %v, want %v", gotErr, wantErr)
+				}
+				assertAny(string(want.Body()), string(got.Body()), t)
 				assertAny(want.RawResponse.Uncompressed, got.RawResponse.Uncompressed, t)
-				assertAny(want.Header().Get("Content-Encoding"), got.Header().Get("Content-Encoding"), t)
-				assertAny(want.Header().Get("Content-Length"), got.Header().Get("Content-Length"), t)
 				assertAny(want.RawResponse.ContentLength, got.RawResponse.ContentLength, t)
+				for _, key := range []string{"Content-Encoding", "Content-Length"} {
+					assertAny(want.Header().Values(key), got.Header().Values(key), t)
+				}
+				if tc.name == "200 GZIP" || tc.name == "404 Gzip" {
+					assertAny(goTransportDecodes(tc.encoding, http2), got.RawResponse.Uncompressed, t)
+				}
 			})
 		}
 	}
 }
 
-// An empty chunked gzip body reads as empty, without error, as with Go's own
-// transport.
-func TestDefaultHttpClientGetEmptyGzipBodyMatchesGoTransport(t *testing.T) {
-	var server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+// A flushed HTTP/2 304 revalidates without error, as in v1.4.1: resty would
+// otherwise fail to open a gzip reader on its empty stream.
+func TestDefaultHttpClientGetFlushedNotModifiedOverHTTP2(t *testing.T) {
+	var server = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Encoding", "gzip")
-		w.WriteHeader(http.StatusOK)
+		w.WriteHeader(http.StatusNotModified)
 		w.(http.Flusher).Flush()
 	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
 	defer server.Close()
-	var want, wantErr = resty.New().R().Get(server.URL)
-	var value, gotErr = CreateDefaultHttpClient().Get(server.URL, nil, nil).Get(context.Background())
-	assertAny(nil, wantErr, t)
-	assertAny(nil, gotErr, t)
-	var got = value.(*resty.Response)
-	assertAny(0, len(got.Body()), t)
-	assertAny(want.RawResponse.Uncompressed, got.RawResponse.Uncompressed, t)
-	assertAny(want.Header().Get("Content-Encoding"), got.Header().Get("Content-Encoding"), t)
-	assertAny(want.RawResponse.ContentLength, got.RawResponse.ContentLength, t)
-}
-
-// An HTTP/1 gzip response declaring Content-Length: 0 has no body, so Go's
-// transport left its headers alone.
-func TestDefaultHttpClientGetEmptyLengthGzipMatchesGoTransport(t *testing.T) {
-	var server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Encoding", "gzip")
-		w.Header().Set("Content-Length", "0")
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer server.Close()
-	var want, wantErr = resty.New().R().Get(server.URL)
-	var value, gotErr = CreateDefaultHttpClient().Get(server.URL, nil, nil).Get(context.Background())
-	assertAny(nil, wantErr, t)
-	assertAny(nil, gotErr, t)
-	var got = value.(*resty.Response)
-	assertAny(false, got.RawResponse.Uncompressed, t)
-	assertAny(want.RawResponse.Uncompressed, got.RawResponse.Uncompressed, t)
-	assertAny(want.Header().Get("Content-Encoding"), got.Header().Get("Content-Encoding"), t)
-	assertAny(want.Header().Get("Content-Length"), got.Header().Get("Content-Length"), t)
-	assertAny(want.RawResponse.ContentLength, got.RawResponse.ContentLength, t)
+	var client = CreateDefaultHttpClient()
+	client.httpClient_.SetTLSClientConfig(&tls.Config{InsecureSkipVerify: true})
+	var value, err = client.Get(server.URL, nil, map[string]string{"If-None-Match": `"cached"`}).Get(context.Background())
+	if err != nil {
+		t.Fatalf("Get error = %v, want a successful 304", err)
+	}
+	var response = value.(*resty.Response)
+	assertAny(2, response.RawResponse.ProtoMajor, t)
+	assertAny(http.StatusNotModified, response.StatusCode(), t)
 }

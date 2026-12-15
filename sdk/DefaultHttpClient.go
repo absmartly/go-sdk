@@ -89,18 +89,16 @@ func (e DefaultHttpClient) Get(url string, query map[string]string, headers map[
 		// metadata Go's transport gave for the responses it decoded, also
 		// when the body then failed to decode. Go read an empty gzip body as
 		// empty, where resty's gzip reader reports io.EOF.
-		if transport, transportErr := e.httpClient_.Transport(); transportErr == nil &&
-			!transport.DisableCompression &&
-			response != nil && response.RawResponse != nil && response.RawResponse.ContentLength != 0 &&
-			response.StatusCode() != http.StatusNotModified &&
-			transportDecodesGzip(response.Header().Get("Content-Encoding"), response.RawResponse.ProtoMajor) {
-			raw := response.RawResponse
-			raw.Header.Del("Content-Encoding")
-			raw.Header.Del("Content-Length")
-			raw.ContentLength = -1
-			raw.Uncompressed = true
-			if errors.Is(err, io.EOF) && len(response.Body()) == 0 {
-				err = nil
+		if response != nil && response.RawResponse != nil && goDecodedGzip(response, err) {
+			if transport, transportErr := e.httpClient_.Transport(); transportErr == nil && !transport.DisableCompression {
+				raw := response.RawResponse
+				raw.Header.Del("Content-Encoding")
+				raw.Header.Del("Content-Length")
+				raw.ContentLength = -1
+				raw.Uncompressed = true
+				if errors.Is(err, io.EOF) && len(response.Body()) == 0 {
+					err = nil
+				}
 			}
 		}
 		if err != nil {
@@ -109,6 +107,21 @@ func (e DefaultHttpClient) Get(url string, query map[string]string, headers map[
 		return response, decodeBrotli(response)
 	})
 	return fut
+}
+
+// goDecodedGzip reports whether Go's transport, negotiating gzip itself, would
+// have decoded this response, which it does when the response frames a body:
+// over HTTP/1 a length other than 0; over HTTP/2 a stream left open after the
+// headers, whose length is -1 unless declared. An HTTP/2 stream that ended
+// with its headers despite a declared length has a body that fails at once
+// with io.ErrUnexpectedEOF, which Go returned undecoded.
+func goDecodedGzip(response *resty.Response, err error) bool {
+	var raw = response.RawResponse
+	if raw.ContentLength == 0 || !transportDecodesGzip(raw.Header.Get("Content-Encoding"), raw.ProtoMajor) {
+		return false
+	}
+	return raw.ProtoMajor != 2 || raw.ContentLength < 0 ||
+		!(errors.Is(err, io.ErrUnexpectedEOF) && len(response.Body()) == 0)
 }
 
 // decodeBrotli replaces a br response body with its decoded bytes. Resty has

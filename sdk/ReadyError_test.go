@@ -3,6 +3,7 @@ package sdk
 import (
 	context2 "context"
 	"errors"
+	"reflect"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -194,17 +195,18 @@ func TestReadyErrorKeptAfterRefreshOfFailedContext(t *testing.T) {
 	}
 }
 
-// A failed refresh of a loaded context does not set ReadyError, which is the
-// initial load's error only, as in the JavaScript and Java SDKs.
 func TestReadyErrorNilAfterFailedRefreshOfLoadedContext(t *testing.T) {
 	setUp()
 	var config = CreateDefaultContextConfig()
 	config.Units_ = units
 	var context = CreateTestContext(config, dataFutureReady)
+	var refreshErr = errors.New("REFRESH FAILED")
 	var refreshFailed, done = future.New()
-	done(nil, errors.New("REFRESH FAILED"))
+	done(nil, refreshErr)
 	setFut(refreshFailed)
-	context.Refresh()
+	if _, err := context.RefreshAsync().Get(context2.Background()); err != refreshErr {
+		t.Fatalf("refresh error = %v, want %v", err, refreshErr)
+	}
 	assertAny(false, context.IsFailed(), t)
 	assertAny(nil, context.ReadyError(), t)
 }
@@ -235,8 +237,6 @@ func TestReadyErrorSurvivesLaterSetDataFailed(t *testing.T) {
 	}
 }
 
-// The initial load's error is kept even when a refresh installs data while
-// that load is still pending, both for the Error event's logger and after.
 func TestReadyErrorKeptWhenRefreshFinishesBeforeFailedLoad(t *testing.T) {
 	setUp()
 	var config = CreateDefaultContextConfig()
@@ -249,6 +249,9 @@ func TestReadyErrorKeptWhenRefreshFinishesBeforeFailedLoad(t *testing.T) {
 	setFut(dataFutureRefresh)
 	if _, err := context.RefreshAsync().Get(context2.Background()); err != nil {
 		t.Fatalf("refresh: %v", err)
+	}
+	if experiments, err := context.GetExperiments(); err != nil || !reflect.DeepEqual(experiments, []string{"exp_test_ab", "exp_test_abc", "exp_test_not_eligible", "exp_test_fullon", "exp_test_new"}) {
+		t.Fatalf("after the refresh, experiments = %v, %v; want the refreshed data installed", experiments, err)
 	}
 	done(nil, initial)
 	context.WaitUntilReady()
@@ -265,8 +268,6 @@ func TestReadyErrorKeptWhenRefreshFinishesBeforeFailedLoad(t *testing.T) {
 	}
 }
 
-// A SetDataFailed call while the initial load is pending does not create
-// ReadyError, before or after that load succeeds.
 func TestReadyErrorNotCreatedBySetDataFailedDuringLoad(t *testing.T) {
 	setUp()
 	var config = CreateDefaultContextConfig()

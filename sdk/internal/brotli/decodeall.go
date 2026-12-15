@@ -12,8 +12,7 @@ import (
 // google/brotli's SaveErrorCode does is missing); with no split that cannot
 // happen, and trailing bytes are still an error. data is only read.
 func DecodeAll(data []byte) ([]byte, error) {
-	var r = &Reader{buf: []byte{}}
-	r.Reset(bytes.NewReader(nil))
-	r.in = data
+	var r = &Reader{src: bytes.NewReader(nil), buf: []byte{}, in: data}
+	decoderStateInit(r)
 	return io.ReadAll(r)
 }
