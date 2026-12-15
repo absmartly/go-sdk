@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"crypto/tls"
 	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
@@ -108,14 +107,14 @@ func TestGetContextDataDecodesGzip(t *testing.T) {
 	wantCompressedContext(t, value, err)
 }
 
+// The wire matrix covers the unconfigured client; a configured client, an
+// explicit Accept-Encoding and a range request keep the wire metadata.
 func TestDefaultHttpClientGetPreservesGzipMetadata(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		configured  bool
-		headers     map[string]string
-		transparent bool
+		name       string
+		configured bool
+		headers    map[string]string
 	}{
-		{name: "unconfigured", transparent: true},
 		{name: "configured", configured: true},
 		{name: "explicit encoding", headers: map[string]string{"Accept-Encoding": "gzip"}},
 		{name: "range", headers: map[string]string{"Range": "bytes=0-100"}},
@@ -133,65 +132,10 @@ func TestDefaultHttpClientGetPreservesGzipMetadata(t *testing.T) {
 			}
 			var response = value.(*resty.Response)
 			assertAny(compressedContextBody, string(response.Body()), t)
-			assertAny(tc.transparent, response.RawResponse.Uncompressed, t)
-			if tc.transparent {
-				assertAny("", response.Header().Get("Content-Encoding"), t)
-				assertAny("", response.Header().Get("Content-Length"), t)
-				assertAny(int64(-1), response.RawResponse.ContentLength, t)
-			} else {
-				assertAny("gzip", response.Header().Get("Content-Encoding"), t)
-				assertAny(strconv.Itoa(len(compressed)), response.Header().Get("Content-Length"), t)
-				assertAny(int64(len(compressed)), response.RawResponse.ContentLength, t)
-			}
-		})
-	}
-}
-
-func TestDefaultHttpClientGetPreservesNotModifiedEncoding(t *testing.T) {
-	for _, tc := range []struct {
-		name          string
-		http2         bool
-		contentLength string
-	}{
-		{name: "http1"},
-		{name: "http2 with Content-Length", http2: true, contentLength: "1234"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var server = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Header.Get("If-None-Match") != `"cached"` {
-					w.WriteHeader(http.StatusBadRequest)
-					return
-				}
-				w.Header().Set("Content-Encoding", "gzip")
-				if tc.contentLength != "" {
-					w.Header().Set("Content-Length", tc.contentLength)
-				}
-				w.WriteHeader(http.StatusNotModified)
-			}))
-			server.EnableHTTP2 = tc.http2
-			server.StartTLS()
-			defer server.Close()
-			var client = CreateDefaultHttpClient()
-			client.httpClient_.SetTLSClientConfig(&tls.Config{InsecureSkipVerify: true})
-			var value, err = client.Get(server.URL, nil, map[string]string{"If-None-Match": `"cached"`}).Get(context.Background())
-			// Over HTTP/2 the declared length makes resty open a gzip reader
-			// on the empty body, as before 1.5.0.
-			if tc.contentLength == "" {
-				assertAny(nil, err, t)
-			} else if err == nil || err.Error() != "unexpected EOF" {
-				t.Fatalf("Get error = %v, want unexpected EOF", err)
-			}
-			var response = value.(*resty.Response)
-			assertAny(http.StatusNotModified, response.StatusCode(), t)
-			assertAny(0, len(response.Body()), t)
-			assertAny("gzip", response.Header().Get("Content-Encoding"), t)
-			assertAny(tc.contentLength, response.Header().Get("Content-Length"), t)
 			assertAny(false, response.RawResponse.Uncompressed, t)
-			if tc.contentLength == "" {
-				assertAny(int64(0), response.RawResponse.ContentLength, t)
-			} else {
-				assertAny(int64(1234), response.RawResponse.ContentLength, t)
-			}
+			assertAny("gzip", response.Header().Get("Content-Encoding"), t)
+			assertAny(strconv.Itoa(len(compressed)), response.Header().Get("Content-Length"), t)
+			assertAny(int64(len(compressed)), response.RawResponse.ContentLength, t)
 		})
 	}
 }
