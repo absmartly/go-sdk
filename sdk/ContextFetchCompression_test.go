@@ -173,13 +173,25 @@ func TestDefaultHttpClientGetPreservesNotModifiedEncoding(t *testing.T) {
 			defer server.Close()
 			var client = CreateDefaultHttpClient()
 			client.httpClient_.SetTLSClientConfig(&tls.Config{InsecureSkipVerify: true})
-			var value, _ = client.Get(server.URL, nil, map[string]string{"If-None-Match": `"cached"`}).Get(context.Background())
+			var value, err = client.Get(server.URL, nil, map[string]string{"If-None-Match": `"cached"`}).Get(context.Background())
+			// Over HTTP/2 the declared length makes resty open a gzip reader
+			// on the empty body, as before 1.5.0.
+			if tc.contentLength == "" {
+				assertAny(nil, err, t)
+			} else if err == nil || err.Error() != "unexpected EOF" {
+				t.Fatalf("Get error = %v, want unexpected EOF", err)
+			}
 			var response = value.(*resty.Response)
 			assertAny(http.StatusNotModified, response.StatusCode(), t)
 			assertAny(0, len(response.Body()), t)
 			assertAny("gzip", response.Header().Get("Content-Encoding"), t)
 			assertAny(tc.contentLength, response.Header().Get("Content-Length"), t)
 			assertAny(false, response.RawResponse.Uncompressed, t)
+			if tc.contentLength == "" {
+				assertAny(int64(0), response.RawResponse.ContentLength, t)
+			} else {
+				assertAny(int64(1234), response.RawResponse.ContentLength, t)
+			}
 		})
 	}
 }
