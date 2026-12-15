@@ -127,10 +127,12 @@ func goDecodedGzip(response *resty.Response) bool {
 	return raw.ContentLength != 0
 }
 
-// decodeBrotli replaces a br response body with its decoded bytes. Resty has
-// already read the body, and decoded it when it was gzip. A body that does
-// not decode fails a 2xx response with a body; on an error status it is left
-// as received, so the caller can still report the status.
+// decodeBrotli replaces a br response body with its decoded bytes after resty
+// has read it, so Size() still reports the encoded size (for gzip, which resty
+// decodes while reading, it is the decoded size). A body that does not decode
+// fails a 2xx response, after resty's retries, which only a gzip decode error
+// triggers; on an error status it is left as received, so the caller can
+// still report the status.
 func decodeBrotli(response *resty.Response) error {
 	if response == nil || response.RawResponse == nil ||
 		response.StatusCode() == http.StatusNoContent || response.StatusCode() == http.StatusResetContent ||
