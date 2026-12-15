@@ -95,3 +95,22 @@ func (r *splitReader) Read(p []byte) (int, error) {
 	r.parts[0] = r.parts[0][n:]
 	return n, nil
 }
+
+// DecodeAll reads data in place: it leaves it unchanged, and a truncated
+// stream is still an error.
+func TestDecodeAllLeavesInputAndRejectsTruncation(t *testing.T) {
+	var valid = []byte{0x0b, 0x08, 0x80, 0x68, 0x65, 0x6c, 0x6c, 0x6f, 0x20, 0x68, 0x65, 0x6c, 0x6c, 0x6f, 0x20, 0x68, 0x65, 0x6c, 0x6c, 0x6f, 0x03}
+	var input = append([]byte(nil), valid...)
+	var got, err = DecodeAll(input)
+	if err != nil || string(got) != "hello hello hello" {
+		t.Fatalf("DecodeAll = %q, %v", got, err)
+	}
+	if !bytes.Equal(input, valid) {
+		t.Fatalf("DecodeAll changed its input to %x", input)
+	}
+	for n := 0; n < len(valid); n++ {
+		if _, err = DecodeAll(valid[:n]); err == nil {
+			t.Fatalf("DecodeAll of the first %d bytes succeeded", n)
+		}
+	}
+}

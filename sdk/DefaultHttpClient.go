@@ -64,16 +64,13 @@ func (e DefaultHttpClient) DefaultHttpClientConfig(config DefaultHttpClientConfi
 	})
 }
 
-// Get sends Accept-Encoding: br, gzip on non-range requests and decodes
-// gzip and Brotli response bodies. The
-// response headers normally retain the server's Content-Encoding even after
-// decoding. When Go would previously have negotiated and decoded gzip itself,
-// Get preserves Go's metadata instead: Uncompressed is true and the encoding
-// and length headers are removed. An Accept-Encoding in headers replaces the
-// default; a br body is then returned as sent,
-// as before 1.5.0, for the caller to decode. A gzip body that does not
-// decode fails the request with resty's decode error, whatever the status, as
-// in earlier releases; a br body that does not decode fails only a 2xx.
+// Get sends Accept-Encoding: br, gzip on non-range requests and decodes gzip
+// and Brotli bodies, keeping the server's Content-Encoding header, except that
+// the unconfigured client reports a gzip response Go's own transport would
+// have decoded as Go does: Uncompressed, without encoding or length headers.
+// An Accept-Encoding in headers replaces the default and leaves a br body as
+// sent. A gzip body that does not decode fails the request whatever the
+// status; a br body that does not decode fails only a 2xx.
 func (e DefaultHttpClient) Get(url string, query map[string]string, headers map[string]string) *future.Future {
 
 	fut := future.Call(func() (future.Value, error) {
@@ -86,13 +83,12 @@ func (e DefaultHttpClient) Get(url string, query map[string]string, headers map[
 		if err != nil || !ownEncoding {
 			return response, err
 		}
-		// Before we set Accept-Encoding ourselves, the unconfigured client
-		// let Go negotiate gzip (except for range requests). Resty now
-		// does the decoding, but callers still get the same metadata.
+		// The unconfigured client used to let Go negotiate gzip: report the
+		// metadata Go's transport gave for the responses it decoded.
 		if transport, transportErr := e.httpClient_.Transport(); transportErr == nil &&
 			!transport.DisableCompression &&
 			response != nil && response.RawResponse != nil && response.RawResponse.ContentLength != 0 &&
-			strings.EqualFold(response.Header().Get("Content-Encoding"), "gzip") {
+			transportDecodesGzip(response.Header().Get("Content-Encoding"), response.RawResponse.ProtoMajor) {
 			raw := response.RawResponse
 			raw.Header.Del("Content-Encoding")
 			raw.Header.Del("Content-Length")

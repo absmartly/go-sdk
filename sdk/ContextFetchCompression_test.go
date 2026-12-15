@@ -210,7 +210,6 @@ func TestGetContextDataDecodesBrotli(t *testing.T) {
 	}
 }
 
-// A response with no Content-Encoding (or identity) is read as it is.
 func TestGetContextDataReadsIdentity(t *testing.T) {
 	var server = newContextServer(t, http.StatusOK, "identity", []byte(compressedContextBody))
 	var value, err = fetchContextData(t, server)
@@ -241,7 +240,6 @@ func TestDefaultHttpClientGetDecodesBrotliSplitAtReadBoundary(t *testing.T) {
 	assertAny("aa", string(value.(*resty.Response).Body()), t)
 }
 
-// An error status still reports the status, not a decode error of its body.
 func TestGetContextDataReportsStatusOfUndecodableBrotliError(t *testing.T) {
 	var server = newContextServer(t, http.StatusServiceUnavailable, "br", []byte("unavailable"))
 	var config = ClientConfig{Endpoint_: server.URL + "/v1", ApiKey_: "test-api-key", Application_: "website",
@@ -256,8 +254,6 @@ func TestGetContextDataReportsStatusOfUndecodableBrotliError(t *testing.T) {
 	}
 }
 
-// A valid br body is decoded on an error status too, so a caller of Get
-// reads the error body as sent before compression.
 func TestDefaultHttpClientGetDecodesBrotliErrorBody(t *testing.T) {
 	var server = newContextServer(t, http.StatusServiceUnavailable, "br", brotliBytes(t, compressedContextBody))
 	var httpClient = CreateDefaultHttpClient()

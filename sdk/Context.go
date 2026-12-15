@@ -121,7 +121,6 @@ type contextState struct {
 	// logger waiting for itself, so it returns at once.
 	readyDeliverer_ *uint64
 
-	// readyError_ is never cleared: a failed context stays failed.
 	readyError_ atomic.Value
 
 	// loggers_ records the goroutines that are inside an event logger call
@@ -890,13 +889,13 @@ func createContext(clock internal.Clock, config ContextConfig, dataFuture *futur
 				var result, ok = val.(jsonmodels.ContextData)
 				if !ok {
 					var invalid = &TypeError{Expected: "jsonmodels.ContextData", Actual: val}
-					tmp.SetDataFailed(invalid)
+					tmp.setInitialLoadFailed(invalid)
 					tmp.LogError(invalid)
 					return
 				}
 				var diagnostics, panicErr = tmp.applyRefreshedData(result)
 				if panicErr != nil {
-					tmp.SetDataFailed(panicErr)
+					tmp.setInitialLoadFailed(panicErr)
 					tmp.dispatchDiagnostics(diagnostics)
 					tmp.LogError(panicErr)
 					return
@@ -904,7 +903,7 @@ func createContext(clock internal.Clock, config ContextConfig, dataFuture *futur
 				tmp.dispatchDiagnostics(diagnostics)
 				tmp.LogEvent(Ready, result)
 			} else {
-				tmp.SetDataFailed(err)
+				tmp.setInitialLoadFailed(err)
 				tmp.LogError(err)
 			}
 
@@ -920,7 +919,7 @@ func createContext(clock internal.Clock, config ContextConfig, dataFuture *futur
 		// clearing it, so a waiter that arrives in between joins it and sees
 		// the error. Nothing after it reads Clock_.
 		var fail = func(err error, diagnostics []bufferedEvent, executed func()) {
-			tmp.SetDataFailed(err)
+			tmp.setInitialLoadFailed(err)
 			tmp.dispatchDiagnostics(diagnostics)
 			tmp.LogError(err)
 			executed()
@@ -4586,6 +4585,16 @@ func panicToError(r interface{}) error {
 }
 
 func (c *Context) SetDataFailed(err error) {
+	c.setDataFailed(err, false)
+}
+
+// setInitialLoadFailed is SetDataFailed for the initial load's failure, the
+// error ReadyError returns.
+func (c *Context) setInitialLoadFailed(err error) {
+	c.setDataFailed(err, true)
+}
+
+func (c *Context) setDataFailed(err error, initial bool) {
 	var receiver = c
 	c = c.live()
 	var st = c.state()
@@ -4603,8 +4612,10 @@ func (c *Context) SetDataFailed(err error) {
 	st.indexVariables_ = map[string][]ExperimentVariables{}
 	c.IndexVariables_ = map[interface{}]interface{}{}
 	c.Data_ = jsonmodels.ContextData{}
-	// Record only the initial readiness transition, before publishing Failed_.
-	if c.Ready_.Load() != true {
+	// Stored before Failed_. A created context records only its initial
+	// load's failure, even after a refresh installed data; a literal, which
+	// has no initial load, records the call that first makes it ready.
+	if initial || (st.manualRoot == nil && c.Ready_.Load() != true) {
 		st.readyError_.Store(readyErrorValue{err})
 	}
 	c.Ready_.Store(true)

@@ -1,6 +1,7 @@
 package sdk
 
 import (
+	context2 "context"
 	"errors"
 	"runtime"
 	"sync"
@@ -231,6 +232,36 @@ func TestReadyErrorSurvivesLaterSetDataFailed(t *testing.T) {
 				t.Fatalf("ReadyError() = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// The initial load's error is kept even when a refresh installs data while
+// that load is still pending, both for the Error event's logger and after.
+func TestReadyErrorKeptWhenRefreshFinishesBeforeFailedLoad(t *testing.T) {
+	setUp()
+	var config = CreateDefaultContextConfig()
+	config.Units_ = units
+	var logger = &readyErrorLogger{}
+	config.EventLogger_ = logger
+	var initial = errors.New("initial provider failed")
+	var pending, done = future.New()
+	var context = CreateTestContext(config, pending)
+	setFut(dataFutureRefresh)
+	if _, err := context.RefreshAsync().Get(context2.Background()); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	done(nil, initial)
+	context.WaitUntilReady()
+	assertAny(true, context.IsFailed(), t)
+	if got := context.ReadyError(); got != initial {
+		t.Fatalf("ReadyError() = %v, want %v", got, initial)
+	}
+	logger.mu.Lock()
+	defer logger.mu.Unlock()
+	assertAny([]error{initial}, logger.seen, t)
+	context.SetDataFailed(errors.New("later failure"))
+	if got := context.ReadyError(); got != initial {
+		t.Fatalf("ReadyError() after a later SetDataFailed = %v, want %v", got, initial)
 	}
 }
 
