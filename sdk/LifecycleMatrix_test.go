@@ -642,6 +642,9 @@ func TestVariableParserPanicFailsLoadInsteadOfStrandingReadiness(t *testing.T) {
 			}
 			assertAny(true, ctx.IsReady(), t)
 			assertAny(true, ctx.IsFailed(), t)
+			if err := ctx.ReadyError(); err == nil || err.Error() != "panic: parser panic" {
+				t.Fatalf("ReadyError() = %v, want the parser panic", err)
+			}
 		})
 	}
 }

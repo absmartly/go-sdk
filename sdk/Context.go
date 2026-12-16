@@ -121,6 +121,8 @@ type contextState struct {
 	// logger waiting for itself, so it returns at once.
 	readyDeliverer_ *uint64
 
+	readyError_ atomic.Value
+
 	// loggers_ records the goroutines that are inside an event logger call
 	// on this context, so a blocking Close from a logger does not wait for
 	// logger delivery that cannot finish until it returns.
@@ -887,13 +889,13 @@ func createContext(clock internal.Clock, config ContextConfig, dataFuture *futur
 				var result, ok = val.(jsonmodels.ContextData)
 				if !ok {
 					var invalid = &TypeError{Expected: "jsonmodels.ContextData", Actual: val}
-					tmp.SetDataFailed(invalid)
+					tmp.setInitialLoadFailed(invalid)
 					tmp.LogError(invalid)
 					return
 				}
 				var diagnostics, panicErr = tmp.applyRefreshedData(result)
 				if panicErr != nil {
-					tmp.SetDataFailed(panicErr)
+					tmp.setInitialLoadFailed(panicErr)
 					tmp.dispatchDiagnostics(diagnostics)
 					tmp.LogError(panicErr)
 					return
@@ -901,7 +903,7 @@ func createContext(clock internal.Clock, config ContextConfig, dataFuture *futur
 				tmp.dispatchDiagnostics(diagnostics)
 				tmp.LogEvent(Ready, result)
 			} else {
-				tmp.SetDataFailed(err)
+				tmp.setInitialLoadFailed(err)
 				tmp.LogError(err)
 			}
 
@@ -917,7 +919,7 @@ func createContext(clock internal.Clock, config ContextConfig, dataFuture *futur
 		// clearing it, so a waiter that arrives in between joins it and sees
 		// the error. Nothing after it reads Clock_.
 		var fail = func(err error, diagnostics []bufferedEvent, executed func()) {
-			tmp.SetDataFailed(err)
+			tmp.setInitialLoadFailed(err)
 			tmp.dispatchDiagnostics(diagnostics)
 			tmp.LogError(err)
 			executed()
@@ -970,6 +972,26 @@ func (c *Context) IsReady() bool {
 
 func (c *Context) IsFailed() bool {
 	return c.Failed_.Load().(bool)
+}
+
+// readyErrorValue boxes the error in contextState.readyError_, which an
+// atomic.Value can only hold with one concrete type.
+type readyErrorValue struct{ err error }
+
+// ReadyError returns the error that made the initial load of the context's
+// data fail, the one that load's Error event carries, or nil while that load
+// is pending or after it succeeded. As readyError() in the JavaScript and Java
+// SDKs. A Refresh or a SetDataFailed call does not change it, except on a
+// manually initialized Context literal, which has no initial load: there a
+// SetDataFailed that first makes it ready sets it, and one after SetData
+// already made it ready does not. Copies of such a literal share the error
+// only if they share the private state (for example, through an initialized
+// Assigners_ map).
+func (c *Context) ReadyError() error {
+	if value, ok := c.state().readyError_.Load().(readyErrorValue); ok {
+		return value.err
+	}
+	return nil
 }
 
 func (c *Context) IsClosed() bool {
@@ -4566,6 +4588,14 @@ func panicToError(r interface{}) error {
 }
 
 func (c *Context) SetDataFailed(err error) {
+	c.setDataFailed(err, false)
+}
+
+func (c *Context) setInitialLoadFailed(err error) {
+	c.setDataFailed(err, true)
+}
+
+func (c *Context) setDataFailed(err error, initial bool) {
 	var receiver = c
 	c = c.live()
 	var st = c.state()
@@ -4583,6 +4613,12 @@ func (c *Context) SetDataFailed(err error) {
 	st.indexVariables_ = map[string][]ExperimentVariables{}
 	c.IndexVariables_ = map[interface{}]interface{}{}
 	c.Data_ = jsonmodels.ContextData{}
+	// Stored before Failed_. A created context records only its initial
+	// load's failure, even after a refresh installed data; a literal, which
+	// has no initial load, records the call that first makes it ready.
+	if initial || (st.manualRoot == nil && c.Ready_.Load() != true) {
+		st.readyError_.Store(readyErrorValue{err})
+	}
 	c.Ready_.Store(true)
 	c.Failed_.Store(true)
 	c.DataLock.Unlock()

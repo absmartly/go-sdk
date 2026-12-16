@@ -6,6 +6,6 @@ package sdk
 // tag without its "v" prefix; the release workflow checks it.
 const (
 	SDKName    = "absmartly-go-sdk"
-	SDKVersion = "1.4.1"
+	SDKVersion = "1.5.0"
 	SDKAgent   = SDKName + "/" + SDKVersion
 )

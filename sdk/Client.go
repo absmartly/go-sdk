@@ -97,7 +97,7 @@ func (c Client) GetApplicationVersion() string {
 }
 
 // GetAgent returns the value sent as the X-Agent header, for example
-// "absmartly-go-sdk/1.4.1".
+// "absmartly-go-sdk/1.5.0".
 func (c Client) GetAgent() string {
 	return c.headers_["X-Agent"]
 }
