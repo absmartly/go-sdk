@@ -2650,6 +2650,13 @@ func (c *Context) refreshAsync() (*future.Future, *refreshOperation) {
 		donefun(nil, err)
 		return tempfuture, nil
 	}
+	// As in the JavaScript and Java SDKs, refreshing a failed context does
+	// nothing: no fetch, no data installed, no event logged.
+	if c.Failed_.Load().(bool) {
+		var tempfuture, donefun = future.New()
+		donefun(nil, nil)
+		return tempfuture, nil
+	}
 
 	st.stateLock_.Lock()
 	if c.Refreshing_.Load().(bool) {
