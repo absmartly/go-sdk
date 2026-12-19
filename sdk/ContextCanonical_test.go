@@ -6,7 +6,6 @@ import (
 	"errors"
 	"github.com/absmartly/go-sdk/sdk/future"
 	"github.com/absmartly/go-sdk/sdk/jsonmodels"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -104,40 +103,20 @@ func TestCustomFieldValueEAfterFinalize(t *testing.T) {
 	}
 }
 
-// countingDataClient counts GetContextData calls.
-type countingDataClient struct {
-	CapturingPublishClient
-	mu    sync.Mutex
-	calls int
-}
-
-func (c *countingDataClient) GetContextData() *future.Future {
-	c.mu.Lock()
-	c.calls++
-	c.mu.Unlock()
-	return c.CapturingPublishClient.GetContextData()
-}
-
-func (c *countingDataClient) callCount() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.calls
-}
-
 // Refreshing a failed context is a no-op, as in the JavaScript and Java SDKs
 // (cross-SDK scenario 229): the provider is not called, no data is installed
 // and no Refresh or Error event is logged.
 func TestRefreshFailedContextIsNoop(t *testing.T) {
 	setUp()
 	var logger = &MockEventLogger{}
-	var client = &countingDataClient{CapturingPublishClient: CapturingPublishClient{contextData: data}}
+	var provider = &countingDataProvider{}
 	var config = CreateDefaultContextConfig()
 	config.Units_ = units
 	config.EventLogger_ = logger
 	var loadErr = errors.New("initial load failed")
 	var failed, done = future.New()
 	done(nil, loadErr)
-	var ctx = trackContext(CreateContext(clock, config, failed, DefaultContextDataProvider{client_: client}, DefaultContextEventHandler{client_: client}, logger, variableParser, audienceMatcher))
+	var ctx = createTrackedContext(clock, config, failed, provider, eventHandler, logger, variableParser, audienceMatcher)
 	ctx.WaitUntilReady()
 	assertAny(true, ctx.IsFailed(), t)
 	logger.Reset()
@@ -149,7 +128,7 @@ func TestRefreshFailedContextIsNoop(t *testing.T) {
 	var copied = *ctx
 	copied.Refresh()
 
-	assertAny(0, client.callCount(), t)
+	assertAny(int32(0), atomic.LoadInt32(&provider.calls), t)
 	assertAny(true, ctx.IsFailed(), t)
 	assertAny(loadErr, ctx.ReadyError(), t)
 	var experiments, err = ctx.GetExperiments()
