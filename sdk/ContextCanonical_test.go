@@ -149,6 +149,23 @@ func TestRefreshClosedFailedContextReturnsClosedError(t *testing.T) {
 	assertAny(ErrContextClosed, getWithTimeout(t, ctx.RefreshAsync()), t)
 }
 
+// A failed context whose close is still settling reports the close, not the
+// failure: the closing check runs before the failed one.
+func TestRefreshClosingFailedContextReturnsClosingError(t *testing.T) {
+	var publisher = &heldPublisher{}
+	var ctx = createHeldPublisherContext(t, publisher, nil)
+	var provider = &countingDataProvider{}
+	ctx.DataProvider_ = provider
+	assertAny(nil, ctx.Track("goal1", nil), t)
+	var closing, _ = ctx.CloseAsync()
+	ctx.SetDataFailed(errors.New("failed"))
+	assertAny(true, ctx.IsFailed(), t)
+	assertAny(ErrContextClosing, getWithTimeout(t, ctx.RefreshAsync()), t)
+	assertAny(int32(0), atomic.LoadInt32(&provider.calls), t)
+	publisher.settle(t, 0, nil)
+	assertAny(nil, getWithTimeout(t, closing), t)
+}
+
 func TestTreatmentQueuesExposures(t *testing.T) {
 	setUp()
 	var config = CreateDefaultContextConfig()
