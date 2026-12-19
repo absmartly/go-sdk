@@ -164,6 +164,8 @@ func TestRefreshClosingFailedContextReturnsClosingError(t *testing.T) {
 	assertAny(int32(0), atomic.LoadInt32(&provider.calls), t)
 	publisher.settle(t, 0, nil)
 	assertAny(nil, getWithTimeout(t, closing), t)
+	assertAny(true, ctx.IsClosed(), t)
+	assertAny(true, ctx.IsFailed(), t)
 }
 
 func TestTreatmentQueuesExposures(t *testing.T) {
