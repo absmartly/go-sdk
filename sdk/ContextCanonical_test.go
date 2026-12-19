@@ -146,11 +146,11 @@ func TestRefreshClosedFailedContextReturnsClosedError(t *testing.T) {
 	var ctx = CreateTestContext(config, failed)
 	ctx.WaitUntilReady()
 	ctx.Close()
-	assertAny(ErrContextClosed, getWithTimeout(t, ctx.RefreshAsync()), t)
+	if err := getWithTimeout(t, ctx.RefreshAsync()); !errors.Is(err, ErrContextClosed) {
+		t.Fatalf("RefreshAsync() error = %v, want ErrContextClosed", err)
+	}
 }
 
-// A failed context whose close is still settling reports the close, not the
-// failure: the closing check runs before the failed one.
 func TestRefreshClosingFailedContextReturnsClosingError(t *testing.T) {
 	var publisher = &heldPublisher{}
 	var ctx = createHeldPublisherContext(t, publisher, nil)
@@ -160,7 +160,9 @@ func TestRefreshClosingFailedContextReturnsClosingError(t *testing.T) {
 	var closing, _ = ctx.CloseAsync()
 	ctx.SetDataFailed(errors.New("failed"))
 	assertAny(true, ctx.IsFailed(), t)
-	assertAny(ErrContextClosing, getWithTimeout(t, ctx.RefreshAsync()), t)
+	if err := getWithTimeout(t, ctx.RefreshAsync()); !errors.Is(err, ErrContextClosing) {
+		t.Fatalf("RefreshAsync() error = %v, want ErrContextClosing", err)
+	}
 	assertAny(int32(0), atomic.LoadInt32(&provider.calls), t)
 	publisher.settle(t, 0, nil)
 	assertAny(nil, getWithTimeout(t, closing), t)
