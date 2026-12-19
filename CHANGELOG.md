@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- `Refresh` and `RefreshAsync` on a failed context (`IsFailed()` is true) now do nothing, as the JavaScript and Java SDKs do (cross-SDK scenario 229): the data provider is not called, no data is installed and no `Refresh` or `Error` event is logged. `Refresh()` returns at once; `RefreshAsync()` returns a future that has already settled, whose `Get` gives a nil error. `IsFailed()`, `ReadyError()` and the empty data are kept. Until now a refresh fetched and installed the data while the context still reported failed, as in v1.1.1. On a closed or closing context, the `RefreshAsync()` future still settles with `ErrContextClosed` or `ErrContextClosing`. A failure does not stop a refresh timer that is already running, and `SetData` or `SetRefreshTimer` can still start one on a failed context; the ticks of either do nothing. Who is affected: callers that refreshed a context whose initial load failed to recover its data; create a new context instead.
+
 ## v1.5.0 (2026-12-17)
 
 Changes since v1.4.1.

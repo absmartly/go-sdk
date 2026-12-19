@@ -3416,3 +3416,23 @@ func TestDeserializerPanicIsReportedAndTreatedAsUnparseable(t *testing.T) {
 	}
 	assertAny(1, errors_, t)
 }
+
+// Refreshing a failed context through a copy with its own index fetches
+// nothing but leaves the copy's reads agreeing with the failed live data.
+func TestCopyRefreshOfFailedContextAdoptsLiveData(t *testing.T) {
+	var before = ruleExperiment("before", "")
+	var ctx, _ = newRuleContext(t, "production", withUnit(), before)
+	ctx.Clock_ = internal.FixedClock{Millis_: 1}
+	var copied = *ctx
+	var provider = &controlledRefreshProvider{}
+	ctx.DataProvider_ = provider
+	ctx.SetDataFailed(errors.New("failed"))
+	if _, found := copied.GetExperiment("before"); !found {
+		t.Fatal("setup: the copy should still see its own index before the refresh")
+	}
+	assertAny(nil, getWithTimeout(t, copied.RefreshAsync()), t)
+	assertAny(int32(0), atomic.LoadInt32(&provider.calls), t)
+	if _, found := copied.GetExperiment("before"); found {
+		t.Error("the copy still finds data the failed context cleared")
+	}
+}

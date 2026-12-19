@@ -103,32 +103,71 @@ func TestCustomFieldValueEAfterFinalize(t *testing.T) {
 	}
 }
 
-// v1.1.1 behaviour: refreshing a context whose initial load failed fetches
-// the data and installs it, logging a Refresh event; the context still
-// reports failed.
-func TestRefreshFailedContextInstallsData(t *testing.T) {
+// Refreshing a failed context is a no-op, as in the JavaScript and Java SDKs
+// (cross-SDK scenario 229): the provider is not called, no data is installed
+// and no Refresh or Error event is logged.
+func TestRefreshFailedContextIsNoop(t *testing.T) {
 	setUp()
 	var logger = &MockEventLogger{}
-	var client = &CapturingPublishClient{contextData: data}
-	var ctx = createCanonicalContext(t, client, dataFutureReady, logger)
-	// No refresh timer, so only the explicit refresh logs a Refresh event.
-	ctx.ClearRefreshTimer()
-	ctx.SetDataFailed(errors.New("initial load failed"))
+	var provider = &countingDataProvider{}
+	var config = CreateDefaultContextConfig()
+	config.Units_ = units
+	config.EventLogger_ = logger
+	var loadErr = errors.New("initial load failed")
+	var failed, done = future.New()
+	done(nil, loadErr)
+	var ctx = createTrackedContext(clock, config, failed, provider, eventHandler, logger, variableParser, audienceMatcher)
+	ctx.WaitUntilReady()
+	assertAny(true, ctx.IsFailed(), t)
 	logger.Reset()
 
-	assertAny(nil, getWithTimeout(t, ctx.RefreshAsync()), t)
+	var ft = ctx.RefreshAsync()
+	assertAny(true, ft.Ready(), t)
+	assertAny(nil, getWithTimeout(t, ft), t)
+	ctx.Refresh()
+	var copied = *ctx
+	copied.Refresh()
+
+	assertAny(int32(0), atomic.LoadInt32(&provider.calls), t)
 	assertAny(true, ctx.IsFailed(), t)
+	assertAny(loadErr, ctx.ReadyError(), t)
 	var experiments, err = ctx.GetExperiments()
 	assertAny(nil, err, t)
-	assertAny(len(data.Experiments), len(experiments), t)
+	assertAny(0, len(experiments), t)
+	assertAny(0, len(logger.GetEvents()), t)
+}
 
-	var refreshes = 0
-	for _, e := range logger.GetEvents() {
-		if e.EventType == Refresh {
-			refreshes++
-		}
+func TestRefreshClosedFailedContextReturnsClosedError(t *testing.T) {
+	setUp()
+	var config = CreateDefaultContextConfig()
+	config.Units_ = units
+	var failed, done = future.New()
+	done(nil, errors.New("initial load failed"))
+	var ctx = CreateTestContext(config, failed)
+	ctx.WaitUntilReady()
+	ctx.Close()
+	if err := getWithTimeout(t, ctx.RefreshAsync()); !errors.Is(err, ErrContextClosed) {
+		t.Fatalf("RefreshAsync() error = %v, want ErrContextClosed", err)
 	}
-	assertAny(1, refreshes, t)
+}
+
+func TestRefreshClosingFailedContextReturnsClosingError(t *testing.T) {
+	var publisher = &heldPublisher{}
+	var ctx = createHeldPublisherContext(t, publisher, nil)
+	var provider = &countingDataProvider{}
+	ctx.DataProvider_ = provider
+	assertAny(nil, ctx.Track("goal1", nil), t)
+	var closing, _ = ctx.CloseAsync()
+	ctx.SetDataFailed(errors.New("failed"))
+	assertAny(true, ctx.IsFailed(), t)
+	if err := getWithTimeout(t, ctx.RefreshAsync()); !errors.Is(err, ErrContextClosing) {
+		t.Fatalf("RefreshAsync() error = %v, want ErrContextClosing", err)
+	}
+	assertAny(int32(0), atomic.LoadInt32(&provider.calls), t)
+	publisher.settle(t, 0, nil)
+	assertAny(nil, getWithTimeout(t, closing), t)
+	assertAny(true, ctx.IsClosed(), t)
+	assertAny(true, ctx.IsFailed(), t)
 }
 
 func TestTreatmentQueuesExposures(t *testing.T) {

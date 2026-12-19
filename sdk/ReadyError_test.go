@@ -170,9 +170,9 @@ func TestReadyErrorOnCopiesWithSharedState(t *testing.T) {
 	}
 }
 
-// A refresh of a failed context keeps IsFailed and ReadyError. Unlike the
-// JavaScript and Java SDKs (cross-SDK scenario 229), Refresh still fetches and
-// installs the data on a failed context, as in v1.1.1.
+// A refresh of a failed context is a no-op, as in the JavaScript and Java
+// SDKs (cross-SDK scenario 229): it keeps IsFailed, ReadyError and the empty
+// data.
 func TestReadyErrorKeptAfterRefreshOfFailedContext(t *testing.T) {
 	setUp()
 	var config = CreateDefaultContextConfig()
@@ -186,8 +186,8 @@ func TestReadyErrorKeptAfterRefreshOfFailedContext(t *testing.T) {
 	context.Refresh()
 	var experiments, err = context.GetExperiments()
 	assertAny(nil, err, t)
-	if len(experiments) != len(refreshData.Experiments) || len(experiments) == 0 {
-		t.Fatalf("after Refresh: experiments %v, want the %d refreshed ones installed", experiments, len(refreshData.Experiments))
+	if len(experiments) != 0 {
+		t.Fatalf("after Refresh: experiments %v, want none installed", experiments)
 	}
 	assertAny(true, context.IsFailed(), t)
 	if got := context.ReadyError(); got != loadErr {
