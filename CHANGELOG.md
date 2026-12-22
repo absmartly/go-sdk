@@ -1,9 +1,12 @@
 # Changelog
 
-## Unreleased
+## v1.5.1 (2026-12-21)
+
+Changes since v1.5.0.
 
 ### Changed
-- `Refresh` and `RefreshAsync` on a failed context (`IsFailed()` is true) now do nothing, as the JavaScript and Java SDKs do (cross-SDK scenario 229): the data provider is not called, no data is installed and no `Refresh` or `Error` event is logged. `Refresh()` returns at once; `RefreshAsync()` returns a future that has already settled, whose `Get` gives a nil error. `IsFailed()`, `ReadyError()` and the empty data are kept. Until now a refresh fetched and installed the data while the context still reported failed, as in v1.1.1. On a closed or closing context, the `RefreshAsync()` future still settles with `ErrContextClosed` or `ErrContextClosing`. A failure does not stop a refresh timer that is already running, and `SetData` or `SetRefreshTimer` can still start one on a failed context; the ticks of either do nothing. Who is affected: callers that refreshed a context whose initial load failed to recover its data; create a new context instead.
+- `Refresh` and `RefreshAsync` on a failed context (`IsFailed()` is true) now do nothing, as the JavaScript and Java SDKs do (cross-SDK scenario 229): the data provider is not called, no data is installed and no `Refresh` or `Error` event is logged. `Refresh()` returns at once; `RefreshAsync()` returns a future that has already settled, whose `Get` gives a nil error. `IsFailed()`, `ReadyError()` and the empty data are kept. Until now a refresh fetched and installed the data while the context still reported failed, as in v1.1.1. On a closed or closing context, the `RefreshAsync()` future still settles with `ErrContextClosed` or `ErrContextClosing`. A failure does not stop a refresh timer that is already running, and `SetData` or `SetRefreshTimer` can still start one on a failed context; the ticks of either do nothing. Who is affected: callers that refreshed a context whose initial load failed to recover its data; create a new context instead. The v1.5.0 notes deferred this change to v2.0; it is brought forward to v1.5.1 to match the JavaScript and Java SDKs. A refresh already in flight when the context fails still installs its data and logs a `Refresh` event; that case is unchanged in 1.x and tracked for v2.0 in [go-sdk#24](https://github.com/absmartly/go-sdk/issues/24).
+- `X-Agent` is `absmartly-go-sdk/1.5.1`. Who is affected: dashboards or filters matching the v1.5.0 agent string exactly.
 
 ## v1.5.0 (2026-12-17)
 
