@@ -63,8 +63,8 @@ func (s publishSpan) batch(event jsonmodels.PublishEvent) jsonmodels.PublishEven
 }
 
 type deferredEvents struct {
-	exposures, goals, cursor int
-	goalsFirst               bool
+	exposures, goals            int
+	goalsFirst, retryGoalsFirst bool
 }
 
 type publishWindow struct {
@@ -72,19 +72,16 @@ type publishWindow struct {
 	deferred   bool
 }
 
-func (d deferredEvents) ranges(split, total int) []publishWindow {
+func (d *deferredEvents) ranges(split, total int) []publishWindow {
 	count := d.exposures + d.goals
 	if count == 0 {
 		return []publishWindow{{0, total, false}}
 	}
-	offset := d.cursor % count
-	var previous []publishWindow
-	if offset < d.exposures {
-		previous = []publishWindow{{offset, d.exposures, true}, {split, split + d.goals, true}, {0, offset, true}}
-	} else {
-		pivot := split + offset - d.exposures
-		previous = []publishWindow{{pivot, split + d.goals, true}, {0, d.exposures, true}, {split, pivot, true}}
+	previous := []publishWindow{{0, d.exposures, true}, {split, split + d.goals, true}}
+	if d.exposures == 0 || (d.retryGoalsFirst && d.goals > 0) {
+		previous[0], previous[1] = previous[1], previous[0]
 	}
+	d.retryGoalsFirst = previous[0].start < split
 	if count == total {
 		return previous
 	}
@@ -102,8 +99,9 @@ func (d deferredEvents) ranges(split, total int) []publishWindow {
 }
 
 type publishProgress struct {
-	accepted []publishSpan
-	deferred deferredEvents
+	accepted                       []publishSpan
+	deferred                       deferredEvents
+	retriedExposures, retriedGoals int
 }
 
 func (progress publishProgress) pending(event jsonmodels.PublishEvent) ([]jsonmodels.Exposure, []jsonmodels.GoalAchievement) {
@@ -243,7 +241,11 @@ func (c Client) publishBatches(event jsonmodels.PublishEvent, progress *publishP
 				rejected++
 			}
 			if window.deferred {
-				progress.deferred.cursor++
+				if start < split {
+					progress.retriedExposures++
+				} else {
+					progress.retriedGoals++
+				}
 			} else if start < split {
 				progress.deferred.exposures++
 				progress.deferred.goalsFirst = true

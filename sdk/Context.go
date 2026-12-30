@@ -4735,7 +4735,7 @@ func (c *Context) flush(onRequeue func(error)) (*future.Future, *gateOperation, 
 					// cannot block the call that started the publish.
 					if err != nil {
 						remainingExposures, remainingGoals := progress.pending(event)
-						c.requeueEvents(st, remainingExposures, remainingGoals, progress.deferred, err)
+						c.requeueEvents(st, remainingExposures, remainingGoals, progress, err)
 					}
 					runLogger(st, op, done, err, func() {
 						for _, span := range progress.accepted {
@@ -4933,7 +4933,8 @@ func (c *Context) callDataProvider() (loaded *future.Future) {
 // it calls the publisher, so events recorded while the publish was in flight
 // are already queued. The failed batch goes in front of them to keep the
 // queue in the order the events happened.
-func (c *Context) requeueEvents(st *contextState, exposures []jsonmodels.Exposure, achievements []jsonmodels.GoalAchievement, deferred deferredEvents, cause error) {
+func (c *Context) requeueEvents(st *contextState, exposures []jsonmodels.Exposure, achievements []jsonmodels.GoalAchievement, progress publishProgress, cause error) {
+	deferred := progress.deferred
 	c.EventLock_.Lock()
 	defer c.EventLock_.Unlock()
 	// st is the state flush resolved: resolving it here could take
@@ -4946,20 +4947,22 @@ func (c *Context) requeueEvents(st *contextState, exposures []jsonmodels.Exposur
 	// the failed batch, so the batch slices must not be changed.
 	var restoredExposures = make([]jsonmodels.Exposure, 0, len(exposures)+len(c.Exposures_))
 	restoredExposures = append(restoredExposures, c.Exposures_[:st.deferred_.exposures]...)
-	restoredExposures = append(restoredExposures, exposures...)
+	restoredExposures = append(restoredExposures, exposures[progress.retriedExposures:deferred.exposures]...)
+	restoredExposures = append(restoredExposures, exposures[:progress.retriedExposures]...)
+	restoredExposures = append(restoredExposures, exposures[deferred.exposures:]...)
 	c.Exposures_ = append(restoredExposures, c.Exposures_[st.deferred_.exposures:]...)
 	st.deferred_.exposures += deferred.exposures
 
 	var restoredAchievements = make([]jsonmodels.GoalAchievement, 0, len(achievements)+len(c.Achievements_))
 	restoredAchievements = append(restoredAchievements, c.Achievements_[:st.deferred_.goals]...)
-	restoredAchievements = append(restoredAchievements, achievements...)
+	restoredAchievements = append(restoredAchievements, achievements[progress.retriedGoals:deferred.goals]...)
+	restoredAchievements = append(restoredAchievements, achievements[:progress.retriedGoals]...)
+	restoredAchievements = append(restoredAchievements, achievements[deferred.goals:]...)
 	c.Achievements_ = append(restoredAchievements, c.Achievements_[st.deferred_.goals:]...)
 	st.deferred_.goals += deferred.goals
 	if deferred.exposures+deferred.goals > 0 {
 		st.deferred_.goalsFirst = deferred.goalsFirst
-	}
-	if size := st.deferred_.exposures + st.deferred_.goals; size > 0 {
-		st.deferred_.cursor = (st.deferred_.cursor + deferred.cursor) % size
+		st.deferred_.retryGoalsFirst = deferred.retryGoalsFirst
 	}
 
 	c.PendingCount_.Store(c.PendingCount_.Load().(int32) + int32(len(exposures)+len(achievements)))

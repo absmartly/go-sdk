@@ -348,7 +348,7 @@ func TestPublishBatchesRepeatedRejections(t *testing.T) {
 	if err := ctx.Publish(); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(logger.names, []string{"ok1", "ok2", "exp0", "goal0", "exp1", "goal1", "exp2", "goal2", "bad1", "bad2"}) {
+	if !reflect.DeepEqual(logger.names, []string{"ok1", "ok2", "exp0", "goal0", "exp1", "goal1", "exp2", "goal2", "bad2", "bad1"}) {
 		t.Fatal(logger.names)
 	}
 }
@@ -532,39 +532,81 @@ func TestPublishBatchesRecoveredDeferredGoal(t *testing.T) {
 
 func TestPublishBatchesRecoveredGoalDuringContinuousRejections(t *testing.T) {
 	for _, exposures := range []bool{false, true} {
-		ctx, transport := batchContext()
-		logger := &batchLog{}
-		ctx.EventLogger_ = logger
-		transport.respond = func(names []string) int { return 413 }
-		ctx.Track("recover", nil)
-		if err := ctx.Publish(); err == nil {
-			t.Fatal("expected rejection")
-		}
-		transport.respond = func(names []string) int {
-			for _, name := range names {
-				if strings.HasPrefix(name, "bad") {
-					return 413
-				}
-			}
-			return 200
-		}
-		for i := 0; i < 4; i++ {
-			ctx.Track(fmt.Sprintf("fresh%d", i), nil)
-			for j := 0; j < 2; j++ {
-				name := fmt.Sprintf("bad%d-%d", i, j)
-				if exposures {
-					ctx.GetTreatment(name)
-				} else {
-					ctx.Track(name, nil)
-				}
-			}
+		for delay := 0; delay < 4; delay++ {
+			ctx, transport := batchContext()
+			logger := &batchLog{}
+			ctx.EventLogger_ = logger
+			transport.respond = func(names []string) int { return 413 }
+			ctx.Track("recover", nil)
 			if err := ctx.Publish(); err == nil {
 				t.Fatal("expected rejection")
 			}
+			var i int
+			transport.respond = func(names []string) int {
+				for _, name := range names {
+					if strings.HasPrefix(name, "bad") || (name == "recover" && i < delay) {
+						return 413
+					}
+				}
+				return 200
+			}
+			want := []string{"recover"}
+			for i = 0; i < 12; i++ {
+				want = append(want, fmt.Sprintf("fresh%d", i))
+				ctx.Track(fmt.Sprintf("fresh%d", i), nil)
+				for j := 0; j < 2; j++ {
+					name := fmt.Sprintf("bad%d-%d", i, j)
+					if exposures {
+						ctx.GetTreatment(name)
+					} else {
+						ctx.Track(name, nil)
+					}
+				}
+				if err := ctx.Publish(); err == nil {
+					t.Fatal("expected rejection")
+				}
+			}
+			sort.Strings(logger.names)
+			sort.Strings(want)
+			if ctx.GetPendingCount() != 24 || !reflect.DeepEqual(logger.names, want) {
+				t.Errorf("delay %d, exposures %v: pending %d, accepted %v", delay, exposures, ctx.GetPendingCount(), logger.names)
+			}
 		}
-		sort.Strings(logger.names)
-		if ctx.GetPendingCount() != 8 || !reflect.DeepEqual(logger.names, []string{"fresh0", "fresh1", "fresh2", "fresh3", "recover"}) {
-			t.Fatalf("pending %d, accepted %v", ctx.GetPendingCount(), logger.names)
+	}
+}
+
+func TestPublishBatchesPartialDeferredRecovery(t *testing.T) {
+	ctx, transport := batchContext()
+	logger := &batchLog{}
+	ctx.EventLogger_ = logger
+	rejected := map[string]bool{"exposure": true, "goal": true}
+	transport.respond = func(names []string) int {
+		for _, name := range names {
+			if rejected[name] {
+				return 413
+			}
 		}
+		return 200
+	}
+	ctx.GetTreatment("exposure")
+	if err := ctx.Publish(); err == nil {
+		t.Fatal("expected rejection")
+	}
+	ctx.Track("goal", nil)
+	if err := ctx.Publish(); err == nil {
+		t.Fatal("expected rejection")
+	}
+	delete(rejected, "exposure")
+	if err := ctx.Publish(); err == nil || ctx.GetPendingCount() != 1 || !reflect.DeepEqual(logger.names, []string{"exposure"}) {
+		t.Fatalf("error %v, pending %d, accepted %v", err, ctx.GetPendingCount(), logger.names)
+	}
+	ctx.Track("new1", nil)
+	ctx.Track("new2", nil)
+	if err := ctx.Publish(); err == nil {
+		t.Fatal("expected rejection")
+	}
+	delete(rejected, "goal")
+	if err := ctx.Publish(); err != nil || !reflect.DeepEqual(logger.names, []string{"exposure", "new1", "new2", "goal"}) {
+		t.Fatalf("error %v, accepted %v", err, logger.names)
 	}
 }
