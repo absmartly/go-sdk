@@ -178,32 +178,90 @@ func (progress publishProgress) pending(event jsonmodels.PublishEvent) ([]jsonmo
 	return append(exposures, tail.Exposures...), append(goals, tail.Goals...)
 }
 
-func batchEnd(event jsonmodels.PublishEvent, start, stop, limit, size int) (int, error) {
+func canSizeAhead(value interface{}, depth int) bool {
+	if depth == 0 {
+		return false
+	}
+	switch v := value.(type) {
+	case nil, bool, string, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, uintptr, float32, float64, json.Number, json.RawMessage, []byte, []string, map[string]string:
+		return true
+	case []interface{}:
+		for _, x := range v {
+			if !canSizeAhead(x, depth-1) {
+				return false
+			}
+		}
+		return true
+	case map[string]interface{}:
+		for _, x := range v {
+			if !canSizeAhead(x, depth-1) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+type publishEncoder struct {
+	event      jsonmodels.PublishEvent
+	attributes json.RawMessage
+	items      []json.RawMessage
+	overhead   int
+}
+
+func (e *publishEncoder) body(count, exposures int) ([]byte, error) {
+	return json.Marshal(struct {
+		jsonmodels.PublishEvent
+		Exposures  []json.RawMessage `json:"exposures"`
+		Goals      []json.RawMessage `json:"goals"`
+		Attributes json.RawMessage   `json:"attributes"`
+	}{e.event, e.items[:exposures], e.items[exposures:count], e.attributes})
+}
+
+func (e *publishEncoder) batchEnd(start, stop, limit int) (int, error) {
+	size := e.overhead
+	split := len(e.event.Exposures)
 	end := start
 	for end < stop && end-start < limit {
-		var item interface{}
-		if end < len(event.Exposures) {
-			item = event.Exposures[end]
-		} else {
-			item = event.Goals[end-len(event.Exposures)]
-		}
-		encoded, err := json.Marshal(item)
-		if err != nil {
-			return 0, err
-		}
-		if end > start && end != len(event.Exposures) {
+		i := end - start
+		if i > 0 && end != split {
 			size++
 		}
-		size += len(encoded)
-		if size > publishTargetBytes && end > start {
-			break
+		if i == len(e.items) {
+			var item interface{}
+			if end < split {
+				item = e.event.Exposures[end]
+			} else {
+				goal := e.event.Goals[end-split]
+				if i > 0 && !canSizeAhead(goal.Properties, 32) {
+					break
+				}
+				item = goal
+			}
+			encoded, err := json.Marshal(item)
+			if err != nil {
+				return 0, err
+			}
+			if i > 0 && size+len(encoded) > publishTargetBytes {
+				break
+			}
+			e.items = append(e.items, encoded)
 		}
+		size += len(e.items[i])
 		end++
 		if size >= publishTargetBytes {
 			break
 		}
 	}
 	return end, nil
+}
+
+func (e *publishEncoder) consume(count int) {
+	for i := 0; i < count; i++ {
+		e.items[i] = nil
+	}
+	e.items = e.items[count:]
 }
 
 func (c Client) publishBatches(event jsonmodels.PublishEvent, progress *publishProgress) error {
@@ -215,16 +273,18 @@ func (c Client) publishBatches(event jsonmodels.PublishEvent, progress *publishP
 	if limit < 1 {
 		limit = 1
 	}
-	envelopeSize := 0
-	if total > 1 {
-		envelope, err := c.serializer_.Serialize(publishSpan{}.batch(event))
-		if err != nil {
-			return err
-		}
-		envelopeSize = len(envelope)
-		if envelopeSize >= publishMaxBytes {
-			return errors.New("publish metadata exceeds the collector size limit")
-		}
+	attributes, err := json.Marshal(event.Attributes)
+	if err != nil {
+		return err
+	}
+	encoder := publishEncoder{event: event, attributes: attributes, items: []json.RawMessage{}}
+	envelope, err := encoder.body(0, 0)
+	if err != nil {
+		return err
+	}
+	encoder.overhead = len(envelope)
+	if encoder.overhead >= publishMaxBytes {
+		return errors.New("publish metadata exceeds the collector size limit")
 	}
 
 	var failure, remoteFailure error
@@ -236,34 +296,26 @@ func (c Client) publishBatches(event jsonmodels.PublishEvent, progress *publishP
 	leadingGoals := !windows[0].deferred && windows[0].start > 0
 	for _, window := range windows {
 		for start := window.start; start < window.end; {
-			end := start + 1
-			if end < window.end && batchLimit > 1 {
-				var err error
-				end, err = batchEnd(event, start, window.end, batchLimit, envelopeSize)
-				if err != nil {
-					return err
+			if remoteFailure != nil && attempts == 0 {
+				if !window.deferred {
+					progress.deferred.goalsFirst = !goalsFirst
 				}
+				return remoteFailure
 			}
-			span := publishSpan{start, end}
-			batch := span.batch(event)
-			body, err := c.serializer_.Serialize(batch)
+			end, err := encoder.batchEnd(start, window.end, batchLimit)
 			if err != nil {
 				return err
 			}
-			if end-start > 1 && len(body) > publishTargetBytes {
-				batchLimit = (end - start + 1) / 2
-				continue
-			}
-			if len(body) > publishMaxBytes {
+			span := publishSpan{start, end}
+			batch := span.batch(event)
+			if encoder.overhead+len(encoder.items[0]) > publishMaxBytes {
 				failure = errors.New("publish event exceeds the collector size limit")
 			} else {
+				body, err := encoder.body(end-start, len(batch.Exposures))
+				if err != nil {
+					return err
+				}
 				if remoteFailure != nil {
-					if attempts == 0 {
-						if !window.deferred {
-							progress.deferred.goalsFirst = !goalsFirst
-						}
-						return remoteFailure
-					}
 					attempts--
 				}
 				response, err := c.put(body)
@@ -286,6 +338,7 @@ func (c Client) publishBatches(event jsonmodels.PublishEvent, progress *publishP
 						}
 					}
 					rejected = 0
+					encoder.consume(end - start)
 					start = end
 					continue
 				}
@@ -315,6 +368,7 @@ func (c Client) publishBatches(event jsonmodels.PublishEvent, progress *publishP
 			if rejected >= publishMaxRejections {
 				return failure
 			}
+			encoder.consume(end - start)
 			start = end
 		}
 	}

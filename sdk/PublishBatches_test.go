@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"reflect"
 	"sort"
@@ -21,12 +22,16 @@ type batchTransport struct {
 	requests [][]string
 	sizes    []int
 	respond  func([]string) int
+	inspect  func(jsonmodels.PublishEvent)
 }
 
 func (b *batchTransport) Put(url string, query, headers map[string]string, body []byte) *future.Future {
 	var event jsonmodels.PublishEvent
 	if err := json.Unmarshal(body, &event); err != nil {
 		panic(err)
+	}
+	if b.inspect != nil {
+		b.inspect(event)
 	}
 	var names []string
 	for _, exposure := range event.Exposures {
@@ -55,6 +60,78 @@ func batchContext() (*Context, *batchTransport) {
 	config.Units_ = map[string]string{"user": "a", "session": "b"}
 	config.PublishDelay_, config.RefreshInterval_ = -1, 0
 	return sdk.CreateContextWith(config, jsonmodels.ContextData{Experiments: []jsonmodels.Experiment{}}), transport
+}
+
+type readerProperty struct {
+	reader *strings.Reader
+	calls  int
+}
+
+func (p *readerProperty) MarshalJSON() ([]byte, error) {
+	p.calls++
+	value, err := io.ReadAll(p.reader)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(string(value))
+}
+
+func TestPublishBatchesFirstEncoding(t *testing.T) {
+	for _, split := range []bool{false, true} {
+		t.Run(fmt.Sprintf("split=%t", split), func(t *testing.T) {
+			ctx, transport := batchContext()
+			detail := &readerProperty{reader: strings.NewReader("order-42")}
+			source := &readerProperty{reader: strings.NewReader("checkout")}
+			ctx.SetAttribute("source", source)
+			ctx.Track("first", map[string]interface{}{"detail": detail})
+			ctx.Track("second", nil)
+			transport.respond = func(names []string) int {
+				if split && len(names) > 1 {
+					return 413
+				}
+				return 200
+			}
+			transport.inspect = func(event jsonmodels.PublishEvent) {
+				if len(event.Attributes) != 1 || event.Attributes[0].Value != "checkout" {
+					t.Errorf("wire attributes: %v", event.Attributes)
+				}
+				for _, goal := range event.Goals {
+					if goal.Name == "first" && goal.Properties["detail"] != "order-42" {
+						t.Errorf("wire detail: %v", goal.Properties["detail"])
+					}
+				}
+			}
+			want := [][]string{{"first", "second"}}
+			if split {
+				want = append(want, []string{"first"}, []string{"second"})
+			}
+			if err := ctx.Publish(); err != nil || ctx.GetPendingCount() != 0 || !reflect.DeepEqual(transport.requests, want) || detail.calls != 1 || source.calls != 1 {
+				t.Fatalf("publish: %v, requests %v, detail calls %d, attribute calls %d", err, transport.requests, detail.calls, source.calls)
+			}
+		})
+	}
+}
+
+func TestPublishBatchesUnsentEncoding(t *testing.T) {
+	ctx, transport := batchContext()
+	detail := &readerProperty{reader: strings.NewReader("order-42")}
+	ctx.Track("large", map[string]interface{}{"value": strings.Repeat("x", (9<<20)-1024)})
+	ctx.Track("next", map[string]interface{}{"detail": []interface{}{detail}, "padding": strings.Repeat("x", 1024)})
+	transport.respond = func(names []string) int { return 401 }
+	if err := ctx.Publish(); err == nil || ctx.GetPendingCount() != 2 || !reflect.DeepEqual(transport.requests, [][]string{{"large"}}) || detail.calls != 0 {
+		t.Fatalf("first publish: %v, requests %v, sizes %v, detail calls %d", err, transport.requests, transport.sizes, detail.calls)
+	}
+	transport.respond = nil
+	transport.inspect = func(event jsonmodels.PublishEvent) {
+		for _, goal := range event.Goals {
+			if goal.Name == "next" && !reflect.DeepEqual(goal.Properties["detail"], []interface{}{"order-42"}) {
+				t.Errorf("wire detail: %v", goal.Properties["detail"])
+			}
+		}
+	}
+	if err := ctx.Publish(); err != nil || ctx.GetPendingCount() != 0 || !reflect.DeepEqual(transport.requests, [][]string{{"large"}, {"large"}, {"next"}}) || detail.calls != 1 {
+		t.Fatalf("retry: %v, requests %v, detail calls %d", err, transport.requests, detail.calls)
+	}
 }
 
 func TestPublishBatchesOutage(t *testing.T) {
