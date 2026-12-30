@@ -4723,22 +4723,28 @@ func (c *Context) flush(onRequeue func(error)) (*future.Future, *gateOperation, 
 			event.Goals = achievements
 			event.Exposures = exposures
 
-			c.callPublisher(event).Listen(
+			var accepted publishProgress
+			c.callPublisher(event, &accepted).Listen(
 				func(value future.Value, err error) {
 					// The publisher may return a future that is already complete,
 					// which runs this callback on the caller's stack, for example
 					// inside CloseAsync. Run the logger and settle the caller's
 					// future on their own goroutine, so a logger that calls Close
 					// cannot block the call that started the publish.
-					if err == nil {
-						// Start the logger first: settledDone runs Close's listeners
-						// synchronously, and a panic there must not leave the
-						// caller's future unsettled.
-						runLogger(st, op, done, nil, func() { c.logEvent(Publish, event) })
-					} else {
-						c.requeueEvents(st, exposures, achievements, eventCount, err)
-						runLogger(st, op, done, err, func() { c.logEvent(Error, err) })
+					if err != nil {
+						remainingExposures, remainingGoals := accepted.pending(event)
+						c.requeueEvents(st, remainingExposures, remainingGoals, err)
 					}
+					runLogger(st, op, done, err, func() {
+						for _, span := range accepted {
+							c.logEvent(Publish, span.batch(event))
+						}
+						if err != nil {
+							c.logEvent(Error, err)
+						} else if len(accepted) == 0 {
+							c.logEvent(Publish, event)
+						}
+					})
 					st.removeInflight(settled)
 					settledDone(nil, err)
 				})
@@ -4879,7 +4885,7 @@ func (st *contextState) lendPublishes() (wait func(func()), end func()) {
 // callPublisher calls the event handler and always returns a future. A
 // handler that panics or returns nil would otherwise leave the drained batch
 // in flight forever, and Close would wait for it for ever.
-func (c *Context) callPublisher(event jsonmodels.PublishEvent) (published *future.Future) {
+func (c *Context) callPublisher(event jsonmodels.PublishEvent, accepted *publishProgress) (published *future.Future) {
 	defer func() {
 		if r := recover(); r != nil {
 			var failed, fail = future.New()
@@ -4887,6 +4893,11 @@ func (c *Context) callPublisher(event jsonmodels.PublishEvent) (published *futur
 			published = failed
 		}
 	}()
+	if client, ok := batchClient(c.EventHandler_); ok {
+		return future.Call(func() (future.Value, error) {
+			return nil, client.publishBatches(event, accepted)
+		})
+	}
 	published = c.EventHandler_.Publish(c.snapshot(), event)
 	if published == nil {
 		var failed, fail = future.New()
@@ -4919,7 +4930,7 @@ func (c *Context) callDataProvider() (loaded *future.Future) {
 // it calls the publisher, so events recorded while the publish was in flight
 // are already queued. The failed batch goes in front of them to keep the
 // queue in the order the events happened.
-func (c *Context) requeueEvents(st *contextState, exposures []jsonmodels.Exposure, achievements []jsonmodels.GoalAchievement, count int32, cause error) {
+func (c *Context) requeueEvents(st *contextState, exposures []jsonmodels.Exposure, achievements []jsonmodels.GoalAchievement, cause error) {
 	c.EventLock_.Lock()
 	defer c.EventLock_.Unlock()
 	// st is the state flush resolved: resolving it here could take
@@ -4938,7 +4949,7 @@ func (c *Context) requeueEvents(st *contextState, exposures []jsonmodels.Exposur
 	restoredAchievements = append(restoredAchievements, achievements...)
 	c.Achievements_ = append(restoredAchievements, c.Achievements_...)
 
-	c.PendingCount_.Store(c.PendingCount_.Load().(int32) + count)
+	c.PendingCount_.Store(c.PendingCount_.Load().(int32) + int32(len(exposures)+len(achievements)))
 }
 
 type FlushMapper struct {
