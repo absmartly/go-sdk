@@ -261,7 +261,7 @@ The data parameter depends on the type of event. Currently, the SDK logs the fol
 | `Error`    | Context receives an error                                  | `error` object                                    |
 | `Ready`    | Context turns ready                                        | `ContextData` used to initialize the context      |
 | `Refresh`  | `Context.Refresh()` method succeeds                        | `ContextData` used to refresh the context         |
-| `Publish`  | `Context.Publish()` method succeeds                        | `PublishEvent` sent to the A/B Smartly collector  |
+| `Publish`  | The collector accepts a batch, even if a later batch fails | `PublishEvent` for the accepted batch              |
 | `Exposure` | `Context.GetTreatment()` method succeeds on first exposure | `Exposure` enqueued for publishing                |
 | `Goal`     | `Context.Track()` method succeeds                          | `GoalAchievement` enqueued for publishing         |
 | `Close`    | `Context.Close()` method succeeds the first time           | `nil`                                             |

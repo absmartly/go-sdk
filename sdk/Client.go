@@ -149,21 +149,26 @@ func (c Client) Publish(event jsonmodels.PublishEvent) *future.Future {
 			return nil, er
 		}
 
-		var fut = c.httpClient_.Put(c.url_, nil, c.headers_, body)
-		var value, err = fut.Get(context.Background())
+		resp, err := c.put(body)
 		if err != nil {
 			return nil, err
 		}
-
-		resp, ok := value.(*resty.Response)
-		if !ok {
-			return nil, errors.New("unexpected response type")
-		}
-
 		if resp.StatusCode()/100 != 2 {
 			return nil, errors.New(resp.Status())
 		}
-		return value, nil
+		return resp, nil
 	})
 	return dataFuture
+}
+
+func (c Client) put(body []byte) (*resty.Response, error) {
+	value, err := c.httpClient_.Put(c.url_, nil, c.headers_, body).Get(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	resp, ok := value.(*resty.Response)
+	if !ok || resp == nil {
+		return nil, errors.New("unexpected response type")
+	}
+	return resp, nil
 }
