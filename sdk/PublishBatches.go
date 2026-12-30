@@ -64,25 +64,41 @@ func (s publishSpan) batch(event jsonmodels.PublishEvent) jsonmodels.PublishEven
 
 type deferredEvents struct {
 	exposures, goals, cursor int
+	goalsFirst               bool
 }
 
-func (d deferredEvents) ranges(split, total int) (fresh, previous []publishSpan) {
-	if d.goals == 0 {
-		fresh = []publishSpan{{d.exposures, total}}
-	} else {
-		fresh = []publishSpan{{d.exposures, split}, {split + d.goals, total}}
+type publishWindow struct {
+	start, end int
+	deferred   bool
+}
+
+func (d deferredEvents) ranges(split, total int) []publishWindow {
+	count := d.exposures + d.goals
+	if count == 0 {
+		return []publishWindow{{0, total, false}}
 	}
-	if d.exposures+d.goals == 0 {
-		return fresh, nil
-	}
-	offset := d.cursor % (d.exposures + d.goals)
+	offset := d.cursor % count
+	var previous []publishWindow
 	if offset < d.exposures {
-		previous = []publishSpan{{offset, d.exposures}, {split, split + d.goals}, {0, offset}}
+		previous = []publishWindow{{offset, d.exposures, true}, {split, split + d.goals, true}, {0, offset, true}}
 	} else {
 		pivot := split + offset - d.exposures
-		previous = []publishSpan{{pivot, split + d.goals}, {0, d.exposures}, {split, pivot}}
+		previous = []publishWindow{{pivot, split + d.goals, true}, {0, d.exposures, true}, {split, pivot, true}}
 	}
-	return fresh, previous
+	if count == total {
+		return previous
+	}
+	first := previous[0].start
+	previous[0].start++
+	windows := []publishWindow{{first, first + 1, true}}
+	if d.goalsFirst {
+		windows = append(windows, publishWindow{split + d.goals, total, false}, publishWindow{d.exposures, split, false})
+	} else if d.goals == 0 {
+		windows = append(windows, publishWindow{d.exposures, total, false})
+	} else {
+		windows = append(windows, publishWindow{d.exposures, split, false}, publishWindow{split + d.goals, total, false})
+	}
+	return append(windows, previous...)
 }
 
 type publishProgress struct {
@@ -162,9 +178,7 @@ func (c Client) publishBatches(event jsonmodels.PublishEvent, progress *publishP
 	attempts := publishRecoveryAttempts
 	batchLimit, rejected, successes := limit, 0, 0
 	split := len(event.Exposures)
-	fresh, previous := progress.deferred.ranges(split, total)
-	for index, window := range append(fresh, previous...) {
-		isDeferred := index >= len(fresh)
+	for _, window := range progress.deferred.ranges(split, total) {
 		for start := window.start; start < window.end; {
 			end := start + 1
 			if end < window.end && batchLimit > 1 {
@@ -199,7 +213,7 @@ func (c Client) publishBatches(event jsonmodels.PublishEvent, progress *publishP
 				}
 				if response.StatusCode()/100 == 2 {
 					progress.accepted = append(progress.accepted, span)
-					if isDeferred {
+					if window.deferred {
 						progress.deferred.exposures -= len(batch.Exposures)
 						progress.deferred.goals -= len(batch.Goals)
 					}
@@ -228,12 +242,14 @@ func (c Client) publishBatches(event jsonmodels.PublishEvent, progress *publishP
 				failure = remoteFailure
 				rejected++
 			}
-			if isDeferred {
+			if window.deferred {
 				progress.deferred.cursor++
 			} else if start < split {
 				progress.deferred.exposures++
+				progress.deferred.goalsFirst = true
 			} else {
 				progress.deferred.goals++
+				progress.deferred.goalsFirst = false
 			}
 			if rejected >= publishMaxRejections {
 				return failure

@@ -429,7 +429,11 @@ func TestPublishBatchesAdjacentRejections(t *testing.T) {
 				t.Fatal("expected rejection")
 			}
 		}
-		if ctx.GetPendingCount() != 2 || !reflect.DeepEqual(delivered, []string{"tail", "fresh0", "fresh1", "fresh2"}) {
+		want := []string{"tail", "fresh0", "fresh1", "fresh2"}
+		if exposures {
+			want = []string{"fresh0", "fresh1", "tail", "fresh2"}
+		}
+		if ctx.GetPendingCount() != 2 || !reflect.DeepEqual(delivered, want) {
 			t.Fatalf("exposures %v: pending %d, delivered %v", exposures, ctx.GetPendingCount(), delivered)
 		}
 	}
@@ -476,6 +480,10 @@ func TestPublishBatchesInterruptedDeferredRetry(t *testing.T) {
 	if err := ctx.Publish(); err != nil || ctx.GetPendingCount() != 0 {
 		t.Fatalf("error %v, pending %d", err, ctx.GetPendingCount())
 	}
+	if len(logger.names) != 9 {
+		t.Fatal(logger.names)
+	}
+	sort.Strings(logger.names[5:])
 	if !reflect.DeepEqual(logger.names, []string{"ok0", "ok1", "ok2", "ok3", "fresh", "bad0", "bad1", "bad2", "bad3"}) {
 		t.Fatal(logger.names)
 	}
@@ -518,6 +526,45 @@ func TestPublishBatchesRecoveredDeferredGoal(t *testing.T) {
 		}
 		if ctx.GetPendingCount() != 2 || !reflect.DeepEqual(logger.names, []string{"recover"}) {
 			t.Errorf("exposures %v: pending %d, accepted %v", exposures, ctx.GetPendingCount(), logger.names)
+		}
+	}
+}
+
+func TestPublishBatchesRecoveredGoalDuringContinuousRejections(t *testing.T) {
+	for _, exposures := range []bool{false, true} {
+		ctx, transport := batchContext()
+		logger := &batchLog{}
+		ctx.EventLogger_ = logger
+		transport.respond = func(names []string) int { return 413 }
+		ctx.Track("recover", nil)
+		if err := ctx.Publish(); err == nil {
+			t.Fatal("expected rejection")
+		}
+		transport.respond = func(names []string) int {
+			for _, name := range names {
+				if strings.HasPrefix(name, "bad") {
+					return 413
+				}
+			}
+			return 200
+		}
+		for i := 0; i < 4; i++ {
+			ctx.Track(fmt.Sprintf("fresh%d", i), nil)
+			for j := 0; j < 2; j++ {
+				name := fmt.Sprintf("bad%d-%d", i, j)
+				if exposures {
+					ctx.GetTreatment(name)
+				} else {
+					ctx.Track(name, nil)
+				}
+			}
+			if err := ctx.Publish(); err == nil {
+				t.Fatal("expected rejection")
+			}
+		}
+		sort.Strings(logger.names)
+		if ctx.GetPendingCount() != 8 || !reflect.DeepEqual(logger.names, []string{"fresh0", "fresh1", "fresh2", "fresh3", "recover"}) {
+			t.Fatalf("pending %d, accepted %v", ctx.GetPendingCount(), logger.names)
 		}
 	}
 }
