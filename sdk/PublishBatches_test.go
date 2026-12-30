@@ -1,6 +1,7 @@
 package sdk
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -8,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/absmartly/go-sdk/sdk/future"
 	"github.com/absmartly/go-sdk/sdk/jsonmodels"
@@ -428,6 +430,9 @@ func TestPublishBatchesAdjacentRejections(t *testing.T) {
 			if err := ctx.Publish(); err == nil {
 				t.Fatal("expected rejection")
 			}
+			if i == 1 && ctx.GetPendingCount() != 2 {
+				t.Fatalf("exposures %v: untried tail still pending after two publishes", exposures)
+			}
 		}
 		want := []string{"tail", "fresh0", "fresh1", "fresh2"}
 		if exposures {
@@ -617,5 +622,114 @@ func TestPublishBatchesPartialDeferredRecovery(t *testing.T) {
 	delete(rejected, "goal")
 	if err := ctx.Publish(); err != nil || !reflect.DeepEqual(logger.names, []string{"exposure", "new1", "new2", "goal"}) {
 		t.Fatalf("error %v, accepted %v", err, logger.names)
+	}
+}
+
+func TestPublishBatchesOverlappingRecovery(t *testing.T) {
+	for _, scenario := range []struct{ recoverExposure, rejectExposures bool }{{false, false}, {false, true}, {true, false}, {true, true}} {
+		for _, order := range []string{"olderFirst", "newerFirst", "interleaved"} {
+			t.Run(fmt.Sprintf("recoverExposure=%t/rejectExposures=%t/%s", scenario.recoverExposure, scenario.rejectExposures, order), func(t *testing.T) {
+				ctx, transport := batchContext()
+				wait, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				if scenario.recoverExposure {
+					ctx.GetTreatment("recover")
+				} else {
+					ctx.Track("recover", nil)
+				}
+				transport.respond = func([]string) int { return 413 }
+				if err := ctx.Publish(); err == nil {
+					t.Fatal("expected rejection")
+				}
+				want := []string{"recover"}
+				var accepted []string
+				recovered := false
+				respond := func(names []string) int {
+					for _, name := range names {
+						if strings.HasPrefix(name, "bad") || name == "recover" && !recovered {
+							return 413
+						}
+					}
+					accepted = append(accepted, names...)
+					return 200
+				}
+				publishes := 0
+				start := func() func() {
+					publishes++
+					for _, prefix := range []string{"fresh", "badA", "badB"} {
+						name := fmt.Sprintf("%s%d", prefix, publishes)
+						want = append(want, name)
+						if scenario.rejectExposures {
+							ctx.GetTreatment(name)
+						} else {
+							ctx.Track(name, nil)
+						}
+					}
+					started, release := make(chan struct{}), make(chan struct{})
+					transport.respond = func(names []string) int {
+						transport.respond = respond
+						close(started)
+						select {
+						case <-release:
+							return respond(names)
+						case <-wait.Done():
+							return 500
+						}
+					}
+					result, err := ctx.PublishAsync()
+					if err != nil {
+						t.Fatal(err)
+					}
+					select {
+					case <-started:
+					case <-wait.Done():
+						t.Fatal("overlapping publish did not start")
+					}
+					return func() {
+						before := len(transport.requests)
+						close(release)
+						_, err := result.Get(wait)
+						if err == nil || !strings.Contains(err.Error(), "413") {
+							t.Fatalf("expected rejection, got %v", err)
+						}
+						if attempts := 1 + len(transport.requests) - before; attempts > 33 {
+							t.Fatalf("publish made %d attempts", attempts)
+						}
+					}
+				}
+				for i := 0; i < 16; i++ {
+					recovered = i > 0
+					first, second := start(), start()
+					switch order {
+					case "olderFirst":
+						first()
+						second()
+					case "newerFirst":
+						second()
+						first()
+					case "interleaved":
+						second()
+						third := start()
+						first()
+						third()
+					}
+					if int(ctx.GetPendingCount())+len(accepted) != len(want) {
+						t.Fatalf("round %d: pending %d, accepted %v", i, ctx.GetPendingCount(), accepted)
+					}
+				}
+				if len(accepted) != publishes+1 {
+					t.Errorf("before final drain: accepted %v", accepted)
+				}
+				transport.respond = func(names []string) int { accepted = append(accepted, names...); return 200 }
+				if err := ctx.Publish(); err != nil || ctx.GetPendingCount() != 0 {
+					t.Fatalf("final drain: %v, pending %d", err, ctx.GetPendingCount())
+				}
+				sort.Strings(want)
+				sort.Strings(accepted)
+				if !reflect.DeepEqual(accepted, want) {
+					t.Fatalf("accepted %v, want %v", accepted, want)
+				}
+			})
+		}
 	}
 }

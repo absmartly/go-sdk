@@ -62,8 +62,57 @@ func (s publishSpan) batch(event jsonmodels.PublishEvent) jsonmodels.PublishEven
 	return event
 }
 
+type retryQueue struct {
+	waiting           []uint64
+	retried, rejected int
+}
+
+func (q retryQueue) count() int {
+	return len(q.waiting) + q.retried + q.rejected
+}
+
+func (q *retryQueue) accept(count int) {
+	q.waiting = q.waiting[count:]
+}
+
+func (q *retryQueue) reject(retry bool) {
+	if retry {
+		q.waiting = q.waiting[1:]
+		q.retried++
+	} else {
+		q.rejected++
+	}
+}
+
+func (q *retryQueue) merge(incoming retryQueue, round uint64, queued, pending func(int)) {
+	merged := make([]uint64, 0, len(q.waiting)+incoming.count())
+	i := 0
+	for j, age := range incoming.waiting {
+		for i < len(q.waiting) && q.waiting[i] < age {
+			queued(i)
+			merged = append(merged, q.waiting[i])
+			i++
+		}
+		pending(incoming.retried + j)
+		merged = append(merged, age)
+	}
+	for ; i < len(q.waiting); i++ {
+		queued(i)
+		merged = append(merged, q.waiting[i])
+	}
+	for j := incoming.retried + len(incoming.waiting); j < incoming.count(); j++ {
+		pending(j)
+		merged = append(merged, round)
+	}
+	for j := 0; j < incoming.retried; j++ {
+		pending(j)
+		merged = append(merged, round)
+	}
+	q.waiting = merged
+}
+
 type deferredEvents struct {
-	exposures, goals            int
+	exposures, goals            retryQueue
 	goalsFirst, retryGoalsFirst bool
 }
 
@@ -73,12 +122,16 @@ type publishWindow struct {
 }
 
 func (d *deferredEvents) ranges(split, total int) []publishWindow {
-	count := d.exposures + d.goals
+	exposures, goals := len(d.exposures.waiting), len(d.goals.waiting)
+	count := exposures + goals
 	if count == 0 {
 		return []publishWindow{{0, total, false}}
 	}
-	previous := []publishWindow{{0, d.exposures, true}, {split, split + d.goals, true}}
-	if d.exposures == 0 || (d.retryGoalsFirst && d.goals > 0) {
+	previous := []publishWindow{{0, exposures, true}, {split, split + goals, true}}
+	if exposures > 0 && goals > 0 && d.exposures.waiting[0] != d.goals.waiting[0] {
+		d.retryGoalsFirst = d.goals.waiting[0] < d.exposures.waiting[0]
+	}
+	if exposures == 0 || (d.retryGoalsFirst && goals > 0) {
 		previous[0], previous[1] = previous[1], previous[0]
 	}
 	d.retryGoalsFirst = previous[0].start < split
@@ -89,19 +142,18 @@ func (d *deferredEvents) ranges(split, total int) []publishWindow {
 	previous[0].start++
 	windows := []publishWindow{{first, first + 1, true}}
 	if d.goalsFirst {
-		windows = append(windows, publishWindow{split + d.goals, total, false}, publishWindow{d.exposures, split, false})
-	} else if d.goals == 0 {
-		windows = append(windows, publishWindow{d.exposures, total, false})
+		windows = append(windows, publishWindow{split + goals, total, false}, publishWindow{exposures, split, false})
+	} else if goals == 0 {
+		windows = append(windows, publishWindow{exposures, total, false})
 	} else {
-		windows = append(windows, publishWindow{d.exposures, split, false}, publishWindow{split + d.goals, total, false})
+		windows = append(windows, publishWindow{exposures, split, false}, publishWindow{split + goals, total, false})
 	}
 	return append(windows, previous...)
 }
 
 type publishProgress struct {
-	accepted                       []publishSpan
-	deferred                       deferredEvents
-	retriedExposures, retriedGoals int
+	accepted []publishSpan
+	deferred deferredEvents
 }
 
 func (progress publishProgress) pending(event jsonmodels.PublishEvent) ([]jsonmodels.Exposure, []jsonmodels.GoalAchievement) {
@@ -212,8 +264,8 @@ func (c Client) publishBatches(event jsonmodels.PublishEvent, progress *publishP
 				if response.StatusCode()/100 == 2 {
 					progress.accepted = append(progress.accepted, span)
 					if window.deferred {
-						progress.deferred.exposures -= len(batch.Exposures)
-						progress.deferred.goals -= len(batch.Goals)
+						progress.deferred.exposures.accept(len(batch.Exposures))
+						progress.deferred.goals.accept(len(batch.Goals))
 					}
 					successes++
 					if rejected > 0 {
@@ -240,18 +292,13 @@ func (c Client) publishBatches(event jsonmodels.PublishEvent, progress *publishP
 				failure = remoteFailure
 				rejected++
 			}
-			if window.deferred {
-				if start < split {
-					progress.retriedExposures++
-				} else {
-					progress.retriedGoals++
-				}
-			} else if start < split {
-				progress.deferred.exposures++
-				progress.deferred.goalsFirst = true
+			if start < split {
+				progress.deferred.exposures.reject(window.deferred)
 			} else {
-				progress.deferred.goals++
-				progress.deferred.goalsFirst = false
+				progress.deferred.goals.reject(window.deferred)
+			}
+			if !window.deferred {
+				progress.deferred.goalsFirst = start < split
 			}
 			if rejected >= publishMaxRejections {
 				return failure
