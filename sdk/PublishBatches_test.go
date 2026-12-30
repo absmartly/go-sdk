@@ -530,14 +530,18 @@ func TestPublishBatchesRecoveredDeferredGoal(t *testing.T) {
 	}
 }
 
-func TestPublishBatchesRecoveredGoalDuringContinuousRejections(t *testing.T) {
-	for _, exposures := range []bool{false, true} {
+func TestPublishBatchesRecoveredEventDuringContinuousRejections(t *testing.T) {
+	for _, scenario := range []struct{ recoverExposure, rejectExposures bool }{{false, false}, {false, true}, {true, false}} {
 		for delay := 0; delay < 4; delay++ {
 			ctx, transport := batchContext()
 			logger := &batchLog{}
 			ctx.EventLogger_ = logger
 			transport.respond = func(names []string) int { return 413 }
-			ctx.Track("recover", nil)
+			if scenario.recoverExposure {
+				ctx.GetTreatment("recover")
+			} else {
+				ctx.Track("recover", nil)
+			}
 			if err := ctx.Publish(); err == nil {
 				t.Fatal("expected rejection")
 			}
@@ -556,7 +560,7 @@ func TestPublishBatchesRecoveredGoalDuringContinuousRejections(t *testing.T) {
 				ctx.Track(fmt.Sprintf("fresh%d", i), nil)
 				for j := 0; j < 2; j++ {
 					name := fmt.Sprintf("bad%d-%d", i, j)
-					if exposures {
+					if scenario.rejectExposures {
 						ctx.GetTreatment(name)
 					} else {
 						ctx.Track(name, nil)
@@ -569,7 +573,7 @@ func TestPublishBatchesRecoveredGoalDuringContinuousRejections(t *testing.T) {
 			sort.Strings(logger.names)
 			sort.Strings(want)
 			if ctx.GetPendingCount() != 24 || !reflect.DeepEqual(logger.names, want) {
-				t.Errorf("delay %d, exposures %v: pending %d, accepted %v", delay, exposures, ctx.GetPendingCount(), logger.names)
+				t.Errorf("delay %d, scenario %+v: pending %d, accepted %v", delay, scenario, ctx.GetPendingCount(), logger.names)
 			}
 		}
 	}
