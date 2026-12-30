@@ -77,10 +77,11 @@ type contextState struct {
 	manualRoot *Context
 	// finalizedFuture_ includes logger delivery; ClosingFuture_ only includes
 	// transport/sealing, allowing loggers to re-enter Close safely.
-	finalizedFuture_ *future.Future
-	publishLogs_     []*future.Future
-	deferred_        deferredEvents
-	retryRound_      uint64
+	finalizedFuture_   *future.Future
+	publishLogs_       []*future.Future
+	deferred_          deferredEvents
+	retryRound_        uint64
+	publishAttributes_ *publishAttributes
 	// publishOps_ are the gate operations of the publishes whose loggers have
 	// not returned, so a blocking Close or Finalize can lend them the custom
 	// audience gate. Guarded by stateLock_.
@@ -4687,6 +4688,13 @@ func (c *Context) flush(onRequeue func(error)) (*future.Future, *gateOperation, 
 			// the queue, so CloseAsync cannot miss it.
 			st.addInflight(settled)
 			st.stateLock_.Lock()
+			if st.publishAttributes_ == nil {
+				st.publishAttributes_ = progress.deferred.attributes
+				if st.publishAttributes_ == nil {
+					st.publishAttributes_ = &publishAttributes{}
+				}
+			}
+			progress.deferred.attributes = st.publishAttributes_
 			var activeLogs []*future.Future
 			for _, f := range st.publishLogs_ {
 				if !f.Ready() {
@@ -4784,6 +4792,9 @@ func (st *contextState) removeInflight(f *future.Future) {
 	for i, g := range st.inflight_ {
 		if g == f {
 			st.inflight_ = append(st.inflight_[:i:i], st.inflight_[i+1:]...)
+			if len(st.inflight_) == 0 {
+				st.publishAttributes_ = nil
+			}
 			break
 		}
 	}
@@ -4956,11 +4967,23 @@ func (c *Context) requeueEvents(st *contextState, exposures []jsonmodels.Exposur
 
 	queuedGoals := len(st.deferred_.goals.waiting)
 	restoredAchievements := make([]jsonmodels.GoalAchievement, 0, len(achievements)+len(c.Achievements_))
+	var encoded goalEncodings
 	st.deferred_.goals.merge(deferred.goals, st.retryRound_,
-		func(i int) { restoredAchievements = append(restoredAchievements, c.Achievements_[i]) },
-		func(i int) { restoredAchievements = append(restoredAchievements, achievements[i]) })
-	restoredAchievements = append(restoredAchievements, achievements[deferred.goals.count():]...)
+		func(i int) {
+			encoded.copyRange(len(restoredAchievements), st.deferred_.encoded, i, 1)
+			restoredAchievements = append(restoredAchievements, c.Achievements_[i])
+		},
+		func(i int) {
+			encoded.copyRange(len(restoredAchievements), deferred.encoded, i, 1)
+			restoredAchievements = append(restoredAchievements, achievements[i])
+		})
+	fresh := deferred.goals.count()
+	encoded.copyRange(len(restoredAchievements), deferred.encoded, fresh, len(achievements)-fresh)
+	restoredAchievements = append(restoredAchievements, achievements[fresh:]...)
+	encoded.copyRange(len(restoredAchievements), st.deferred_.encoded, queuedGoals, len(c.Achievements_)-queuedGoals)
 	c.Achievements_ = append(restoredAchievements, c.Achievements_[queuedGoals:]...)
+	st.deferred_.encoded = encoded
+	st.deferred_.attributes = deferred.attributes
 	if deferred.exposures.count()+deferred.goals.count() > 0 {
 		st.deferred_.goalsFirst = deferred.goalsFirst
 		st.deferred_.retryGoalsFirst = deferred.retryGoalsFirst

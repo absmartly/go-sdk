@@ -62,6 +62,18 @@ func batchContext() (*Context, *batchTransport) {
 	return sdk.CreateContextWith(config, jsonmodels.ContextData{Experiments: []jsonmodels.Experiment{}}), transport
 }
 
+type batchAmount struct{ Cents int }
+
+func (a batchAmount) MarshalJSON() ([]byte, error) {
+	return json.Marshal(fmt.Sprintf("%d.%02d", a.Cents/100, a.Cents%100))
+}
+
+type batchStatus int
+
+func (batchStatus) MarshalText() ([]byte, error) {
+	return []byte("paid"), nil
+}
+
 type batchCurrency string
 
 type batchUUID [16]byte
@@ -75,7 +87,7 @@ func TestPublishBatchesTypedProperties(t *testing.T) {
 	for _, value := range []interface{}{
 		batchCurrency("EUR"), []int{1, 2}, map[string]float64{"total": 9.5},
 		[]map[string]interface{}{{"sku": sku}}, struct{ SKU string }{sku}, &sku,
-		time.Unix(1, 0).UTC(), time.Second, batchUUID{1},
+		time.Unix(1, 0).UTC(), time.Second, batchUUID{1}, batchAmount{1234}, batchStatus(1),
 	} {
 		t.Run(fmt.Sprintf("%T", value), func(t *testing.T) {
 			ctx, transport := batchContext()
@@ -144,8 +156,13 @@ func TestPublishBatchesAddressableEncoder(t *testing.T) {
 	details := []readerProperty{{reader: strings.NewReader("order-42")}}
 	ctx.Track("first", nil)
 	ctx.Track("second", map[string]interface{}{"order": struct{ Details []readerProperty }{details}})
+	transport.inspect = func(event jsonmodels.PublishEvent) {
+		if len(event.Goals) != 2 || !reflect.DeepEqual(event.Goals[1].Properties["order"], map[string]interface{}{"Details": []interface{}{"order-42"}}) {
+			t.Errorf("wire goals: %v", event.Goals)
+		}
+	}
 	transport.respond = func(names []string) int { return 401 }
-	if err := ctx.Publish(); err == nil || details[0].calls != 0 || !reflect.DeepEqual(transport.requests, [][]string{{"first"}}) {
+	if err := ctx.Publish(); err == nil || details[0].calls != 1 || !reflect.DeepEqual(transport.requests, [][]string{{"first", "second"}}) {
 		t.Fatalf("first publish: %v, requests %v, calls %d", err, transport.requests, details[0].calls)
 	}
 	transport.respond = nil
@@ -157,22 +174,159 @@ func TestPublishBatchesAddressableEncoder(t *testing.T) {
 func TestPublishBatchesUnsentEncoding(t *testing.T) {
 	ctx, transport := batchContext()
 	detail := &readerProperty{reader: strings.NewReader("order-42")}
+	later := &readerProperty{reader: strings.NewReader("later")}
 	ctx.Track("large", map[string]interface{}{"value": strings.Repeat("x", (9<<20)-1024)})
 	ctx.Track("next", map[string]interface{}{"detail": []interface{}{detail}, "padding": strings.Repeat("x", 1024)})
+	ctx.Track("last", map[string]interface{}{"detail": later})
 	transport.respond = func(names []string) int { return 401 }
-	if err := ctx.Publish(); err == nil || ctx.GetPendingCount() != 2 || !reflect.DeepEqual(transport.requests, [][]string{{"large"}}) || detail.calls != 0 {
-		t.Fatalf("first publish: %v, requests %v, sizes %v, detail calls %d", err, transport.requests, transport.sizes, detail.calls)
+	if err := ctx.Publish(); err == nil || ctx.GetPendingCount() != 3 || !reflect.DeepEqual(transport.requests, [][]string{{"large"}}) || detail.calls != 1 || later.calls != 0 {
+		t.Fatalf("first publish: %v, requests %v, sizes %v, calls %d %d", err, transport.requests, transport.sizes, detail.calls, later.calls)
 	}
 	transport.respond = nil
 	transport.inspect = func(event jsonmodels.PublishEvent) {
 		for _, goal := range event.Goals {
+			if goal.Name == "last" && goal.Properties["detail"] != "later" {
+				t.Errorf("wire detail: %v", goal.Properties["detail"])
+			}
 			if goal.Name == "next" && !reflect.DeepEqual(goal.Properties["detail"], []interface{}{"order-42"}) {
 				t.Errorf("wire detail: %v", goal.Properties["detail"])
 			}
 		}
 	}
-	if err := ctx.Publish(); err != nil || ctx.GetPendingCount() != 0 || !reflect.DeepEqual(transport.requests, [][]string{{"large"}, {"large"}, {"next"}}) || detail.calls != 1 {
-		t.Fatalf("retry: %v, requests %v, detail calls %d", err, transport.requests, detail.calls)
+	if err := ctx.Publish(); err != nil || ctx.GetPendingCount() != 0 || !reflect.DeepEqual(transport.requests, [][]string{{"large"}, {"large"}, {"next", "last"}}) || detail.calls != 1 || later.calls != 1 {
+		t.Fatalf("retry: %v, requests %v, calls %d %d", err, transport.requests, detail.calls, later.calls)
+	}
+}
+
+type batchPropertyLog struct {
+	properties []interface{}
+}
+
+func (l *batchPropertyLog) HandleEvent(_ Context, kind EventType, data interface{}) {
+	if kind == Publish {
+		for _, goal := range data.(jsonmodels.PublishEvent).Goals {
+			l.properties = append(l.properties, goal.Properties["detail"])
+		}
+	}
+}
+
+func TestPublishBatchesRetainedEncoding(t *testing.T) {
+	ctx, transport := batchContext()
+	logger := &batchPropertyLog{}
+	ctx.EventLogger_ = logger
+	source := &readerProperty{reader: strings.NewReader("checkout")}
+	ctx.SetAttribute("source", source)
+	var values []*readerProperty
+	track := func(s string) {
+		value := &readerProperty{reader: strings.NewReader(s)}
+		values = append(values, value)
+		ctx.Track("purchase", map[string]interface{}{"detail": value})
+	}
+	track("first")
+	track("rejected")
+	track("last")
+	var seen [][]string
+	transport.inspect = func(event jsonmodels.PublishEvent) {
+		if len(event.Attributes) == 0 || event.Attributes[0].Value != "checkout" {
+			t.Errorf("wire attributes: %v", event.Attributes)
+		}
+		var details []string
+		for _, goal := range event.Goals {
+			details = append(details, fmt.Sprint(goal.Properties["detail"]))
+		}
+		seen = append(seen, details)
+	}
+	transport.respond = func(names []string) int {
+		for _, v := range seen[len(seen)-1] {
+			if v == "rejected" {
+				return 413
+			}
+		}
+		return 200
+	}
+	if err := ctx.Publish(); err == nil || ctx.GetPendingCount() != 1 {
+		t.Fatalf("rejection: %v, pending %d, wire %v", err, ctx.GetPendingCount(), seen)
+	}
+	ctx.SetAttribute("new", "value")
+	track("fourth")
+	transport.respond = func([]string) int { return 401 }
+	if err := ctx.Publish(); err == nil || ctx.GetPendingCount() != 2 {
+		t.Fatalf("interrupted: %v, pending %d, wire %v", err, ctx.GetPendingCount(), seen)
+	}
+	transport.respond = nil
+	if err := ctx.Publish(); err != nil || ctx.GetPendingCount() != 0 {
+		t.Fatal(err, ctx.GetPendingCount())
+	}
+	want := [][]string{{"first", "rejected", "last"}, {"first", "rejected"}, {"first"}, {"rejected"}, {"last"}, {"rejected"}, {"rejected"}, {"fourth"}}
+	wantLogged := []*readerProperty{values[0], values[2], values[1], values[3]}
+	if !reflect.DeepEqual(seen, want) || source.calls != 1 || len(logger.properties) != len(wantLogged) {
+		t.Fatalf("wire %v, source calls %d, logger %v", seen, source.calls, logger.properties)
+	}
+	for i, value := range wantLogged {
+		if value.calls != 1 || logger.properties[i] != value {
+			t.Fatalf("goal %d, calls %d, logger %v", i, value.calls, logger.properties)
+		}
+	}
+}
+
+func TestPublishBatchesOverlappingEncoding(t *testing.T) {
+	ctx, transport := batchContext()
+	wait, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	source := &readerProperty{reader: strings.NewReader("checkout")}
+	ctx.SetAttribute("source", source)
+	first := &readerProperty{reader: strings.NewReader("older")}
+	second := &readerProperty{reader: strings.NewReader("newer")}
+	ctx.Track("same", map[string]interface{}{"detail": first})
+	started, release := make(chan struct{}), make(chan struct{})
+	transport.respond = func([]string) int {
+		close(started)
+		select {
+		case <-release:
+			return 401
+		case <-wait.Done():
+			return 500
+		}
+	}
+	op, err := ctx.PublishAsync()
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-wait.Done():
+		t.Fatal("first publish did not start")
+	}
+	transport.respond = func([]string) int { return 401 }
+	ctx.SetAttribute("added", "new")
+	ctx.Track("same", map[string]interface{}{"detail": second})
+	if err := ctx.Publish(); err == nil {
+		t.Fatal("expected second request to fail")
+	}
+	ctx.Track("same", map[string]interface{}{"detail": "fresh"})
+	close(release)
+	if _, err := op.Get(wait); err == nil || ctx.GetPendingCount() != 3 {
+		t.Fatal(err, ctx.GetPendingCount())
+	}
+	var seen []interface{}
+	transport.inspect = func(event jsonmodels.PublishEvent) {
+		if len(seen) == 0 && (len(event.Attributes) != 2 || event.Attributes[0].Value != "checkout" || event.Attributes[1].Value != "new") {
+			t.Errorf("retry attributes: %v", event.Attributes)
+		}
+		for _, goal := range event.Goals {
+			seen = append(seen, goal.Properties["detail"])
+		}
+	}
+	transport.respond = nil
+	if err := ctx.Publish(); err != nil || ctx.GetPendingCount() != 0 || !reflect.DeepEqual(seen, []interface{}{"older", "newer", "fresh"}) || first.calls != 1 || second.calls != 1 {
+		t.Fatalf("retry: %v, seen %v, calls %d %d", err, seen, first.calls, second.calls)
+	}
+	if source.calls != 1 {
+		t.Fatalf("attribute calls: %d", source.calls)
+	}
+	ctx.Track("same", map[string]interface{}{"detail": "next"})
+	if err := ctx.Publish(); err != nil || !reflect.DeepEqual(seen, []interface{}{"older", "newer", "fresh", "next"}) {
+		t.Fatal(err, seen)
 	}
 }
 

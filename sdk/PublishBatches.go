@@ -4,9 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"reflect"
 	"sort"
-	"time"
+	"sync"
 
 	"github.com/absmartly/go-sdk/sdk/jsonmodels"
 )
@@ -113,7 +112,46 @@ func (q *retryQueue) merge(incoming retryQueue, round uint64, queued, pending fu
 	q.waiting = merged
 }
 
+type goalEncodings map[int]json.RawMessage
+
+func (dest *goalEncodings) copyRange(at int, source goalEncodings, from, count int) {
+	if len(source) == 0 {
+		return
+	}
+	for i := 0; i < count; i++ {
+		if encoded := source[from+i]; encoded != nil {
+			if *dest == nil {
+				*dest = make(goalEncodings)
+			}
+			(*dest)[at+i] = encoded
+		}
+	}
+}
+
+type publishAttributes struct {
+	mu      sync.Mutex
+	encoded []json.RawMessage
+}
+
+func (a *publishAttributes) encode(attributes []jsonmodels.Attribute) ([]json.RawMessage, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.encoded == nil {
+		a.encoded = make([]json.RawMessage, 0, len(attributes))
+	}
+	for len(a.encoded) < len(attributes) {
+		encoded, err := json.Marshal(attributes[len(a.encoded)])
+		if err != nil {
+			return nil, err
+		}
+		a.encoded = append(a.encoded, encoded)
+	}
+	return a.encoded[:len(attributes)], nil
+}
+
 type deferredEvents struct {
+	encoded                     goalEncodings
+	attributes                  *publishAttributes
 	exposures, goals            retryQueue
 	goalsFirst, retryGoalsFirst bool
 }
@@ -161,7 +199,7 @@ type publishProgress struct {
 	deferred deferredEvents
 }
 
-func (progress publishProgress) pending(event jsonmodels.PublishEvent) ([]jsonmodels.Exposure, []jsonmodels.GoalAchievement) {
+func (progress *publishProgress) pending(event jsonmodels.PublishEvent) ([]jsonmodels.Exposure, []jsonmodels.GoalAchievement) {
 	if len(progress.accepted) == 0 {
 		return event.Exposures, event.Goals
 	}
@@ -170,69 +208,23 @@ func (progress publishProgress) pending(event jsonmodels.PublishEvent) ([]jsonmo
 	start := 0
 	accepted := append([]publishSpan(nil), progress.accepted...)
 	sort.Slice(accepted, func(i, j int) bool { return accepted[i].start < accepted[j].start })
-	for _, span := range accepted {
+	var encoded goalEncodings
+	total := len(event.Exposures) + len(event.Goals)
+	for _, span := range append(accepted, publishSpan{total, total}) {
 		gap := publishSpan{start, span.start}.batch(event)
 		exposures = append(exposures, gap.Exposures...)
+		encoded.copyRange(len(goals), progress.deferred.encoded, span.start-len(event.Exposures)-len(gap.Goals), len(gap.Goals))
 		goals = append(goals, gap.Goals...)
 		start = span.end
 	}
-	tail := publishSpan{start, len(event.Exposures) + len(event.Goals)}.batch(event)
-	return append(exposures, tail.Exposures...), append(goals, tail.Goals...)
-}
-
-func canSizeAhead(value reflect.Value, depth int) bool {
-	if !value.IsValid() {
-		return true
-	}
-	if depth == 0 {
-		return false
-	}
-	t := value.Type()
-	switch t {
-	case reflect.TypeOf(time.Time{}), reflect.TypeOf((*time.Time)(nil)), reflect.TypeOf(json.RawMessage{}), reflect.TypeOf((*json.RawMessage)(nil)), reflect.TypeOf([]byte{}):
-		return true
-	}
-	if t.Implements(jsonMarshalerType) {
-		return false
-	}
-	if t.Implements(textMarshalerType) {
-		return t.Kind() == reflect.Array && t.Elem().Kind() == reflect.Uint8
-	}
-	if value.CanAddr() {
-		pointer := value.Addr().Type()
-		if pointer.Implements(jsonMarshalerType) || pointer.Implements(textMarshalerType) {
-			return false
-		}
-	}
-	switch value.Kind() {
-	case reflect.Ptr, reflect.Interface:
-		return canSizeAhead(value.Elem(), depth-1)
-	case reflect.Map:
-		for iter := value.MapRange(); iter.Next(); {
-			if !canSizeAhead(iter.Key(), depth-1) || !canSizeAhead(iter.Value(), depth-1) {
-				return false
-			}
-		}
-	case reflect.Slice, reflect.Array:
-		for i := 0; i < value.Len(); i++ {
-			if !canSizeAhead(value.Index(i), depth-1) {
-				return false
-			}
-		}
-	case reflect.Struct:
-		for i := 0; i < value.NumField(); i++ {
-			field := t.Field(i)
-			if (field.PkgPath == "" || field.Anonymous) && field.Tag.Get("json") != "-" && !canSizeAhead(value.Field(i), depth-1) {
-				return false
-			}
-		}
-	}
-	return true
+	progress.deferred.encoded = encoded
+	return exposures, goals
 }
 
 type publishEncoder struct {
 	event      jsonmodels.PublishEvent
-	attributes json.RawMessage
+	attributes []json.RawMessage
+	goals      goalEncodings
 	items      []json.RawMessage
 	overhead   int
 }
@@ -242,7 +234,7 @@ func (e *publishEncoder) body(count, exposures int) ([]byte, error) {
 		jsonmodels.PublishEvent
 		Exposures  []json.RawMessage `json:"exposures"`
 		Goals      []json.RawMessage `json:"goals"`
-		Attributes json.RawMessage   `json:"attributes"`
+		Attributes []json.RawMessage `json:"attributes"`
 	}{e.event, e.items[:exposures], e.items[exposures:count], e.attributes})
 }
 
@@ -256,24 +248,27 @@ func (e *publishEncoder) batchEnd(start, stop, limit int) (int, error) {
 			size++
 		}
 		if i == len(e.items) {
-			var item interface{}
-			if end < split {
-				item = e.event.Exposures[end]
-			} else {
-				goal := e.event.Goals[end-split]
-				if i > 0 && !canSizeAhead(reflect.ValueOf(goal.Properties), 64) {
-					break
+			goalIndex := end - split
+			encoded := e.goals[goalIndex]
+			if encoded == nil {
+				var err error
+				if end < split {
+					encoded, err = json.Marshal(e.event.Exposures[end])
+				} else {
+					goal := e.event.Goals[goalIndex]
+					encoded, err = json.Marshal(goal)
+					if err == nil && len(goal.Properties) > 0 {
+						e.goals[goalIndex] = encoded
+					}
 				}
-				item = goal
-			}
-			encoded, err := json.Marshal(item)
-			if err != nil {
-				return 0, err
-			}
-			if i > 0 && size+len(encoded) > publishTargetBytes {
-				break
+				if err != nil {
+					return 0, err
+				}
 			}
 			e.items = append(e.items, encoded)
+		}
+		if i > 0 && size+len(e.items[i]) > publishTargetBytes {
+			break
 		}
 		size += len(e.items[i])
 		end++
@@ -300,11 +295,15 @@ func (c Client) publishBatches(event jsonmodels.PublishEvent, progress *publishP
 	if limit < 1 {
 		limit = 1
 	}
-	attributes, err := json.Marshal(event.Attributes)
+	deferred := &progress.deferred
+	if deferred.encoded == nil {
+		deferred.encoded = make(goalEncodings)
+	}
+	attributes, err := deferred.attributes.encode(event.Attributes)
 	if err != nil {
 		return err
 	}
-	encoder := publishEncoder{event: event, attributes: attributes, items: []json.RawMessage{}}
+	encoder := publishEncoder{event: event, attributes: attributes, goals: deferred.encoded, items: []json.RawMessage{}}
 	envelope, err := encoder.body(0, 0)
 	if err != nil {
 		return err
@@ -351,6 +350,9 @@ func (c Client) publishBatches(event jsonmodels.PublishEvent, progress *publishP
 				}
 				if response.StatusCode()/100 == 2 {
 					progress.accepted = append(progress.accepted, span)
+					for i := end - len(batch.Goals); i < end; i++ {
+						delete(encoder.goals, i-split)
+					}
 					if window.deferred {
 						progress.deferred.exposures.accept(len(batch.Exposures))
 						progress.deferred.goals.accept(len(batch.Goals))
