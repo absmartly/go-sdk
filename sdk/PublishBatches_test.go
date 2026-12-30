@@ -82,6 +82,8 @@ func TestPublishBatchesOutage(t *testing.T) {
 
 func TestPublishBatchesPartialFailure(t *testing.T) {
 	ctx, transport := batchContext()
+	logger := &batchLog{}
+	ctx.EventLogger_ = logger
 	ctx.GetTreatment("exposure")
 	for _, name := range []string{"a", "b", "c"} {
 		ctx.Track(name, nil)
@@ -99,8 +101,14 @@ func TestPublishBatchesPartialFailure(t *testing.T) {
 	if err := ctx.Publish(); err == nil || !strings.Contains(err.Error(), "401") || ctx.GetPendingCount() != 3 {
 		t.Fatalf("publish: %v, pending %d", err, ctx.GetPendingCount())
 	}
+	if !reflect.DeepEqual(logger.names, []string{"exposure", "a"}) {
+		t.Fatal(logger.names)
+	}
 	if err := ctx.CloseWithError(); err != nil {
 		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(logger.names, []string{"exposure", "a", "b", "c", "during"}) {
+		t.Fatal(logger.names)
 	}
 	if !reflect.DeepEqual(transport.requests, [][]string{{"exposure", "a", "b", "c"}, {"exposure", "a"}, {"b", "c"}, {"b", "c", "during"}}) {
 		t.Fatal(transport.requests)
@@ -263,5 +271,212 @@ func TestPublishBatchesRecoveryPartitions(t *testing.T) {
 		if !reflect.DeepEqual(delivered, []string{"0", "1", "2", "3", "4"}) {
 			t.Fatalf("mask %d: %v", rejected, delivered)
 		}
+	}
+}
+
+type batchLog struct {
+	names   []string
+	batches int
+}
+
+func (logger *batchLog) HandleEvent(_ Context, kind EventType, data interface{}) {
+	if kind != Publish {
+		return
+	}
+	event := data.(jsonmodels.PublishEvent)
+	logger.batches++
+	for _, item := range event.Exposures {
+		logger.names = append(logger.names, item.Name)
+	}
+	for _, item := range event.Goals {
+		logger.names = append(logger.names, item.Name)
+	}
+}
+
+func TestPublishBatchesValueClientStopsOnUnauthorized(t *testing.T) {
+	ctx, transport := batchContext()
+	ctx.EventHandler_ = CreateDefaultContextEventHandler(CreateClient(ClientConfig{}, transport))
+	logger := &batchLog{}
+	ctx.EventLogger_ = logger
+	for _, name := range []string{"a", "b", "c", "d"} {
+		ctx.Track(name, nil)
+	}
+	transport.respond = func(names []string) int {
+		if len(names) > 2 {
+			return 413
+		}
+		if len(transport.requests) == 2 {
+			return 401
+		}
+		return 200
+	}
+	if err := ctx.Publish(); err == nil || !strings.Contains(err.Error(), "401") || ctx.GetPendingCount() != 4 || len(transport.requests) != 2 || logger.batches != 0 {
+		t.Fatalf("error %v, pending %d, requests %v, accepted %v", err, ctx.GetPendingCount(), transport.requests, logger.names)
+	}
+	if err := ctx.Publish(); err != nil || logger.batches != 2 || !reflect.DeepEqual(logger.names, []string{"a", "b", "c", "d"}) {
+		t.Fatalf("error %v, batches %d, accepted %v", err, logger.batches, logger.names)
+	}
+}
+
+func TestPublishBatchesRepeatedRejections(t *testing.T) {
+	ctx, transport := batchContext()
+	logger := &batchLog{}
+	ctx.EventLogger_ = logger
+	transport.respond = func(names []string) int {
+		for _, name := range names {
+			if strings.HasPrefix(name, "bad") {
+				return 413
+			}
+		}
+		return 200
+	}
+	ctx.GetTreatment("bad1")
+	ctx.GetTreatment("ok1")
+	ctx.Track("bad2", nil)
+	ctx.Track("ok2", nil)
+	if err := ctx.Publish(); err == nil || !reflect.DeepEqual(logger.names, []string{"ok1", "ok2"}) {
+		t.Fatalf("publish: %v, accepted %v", err, logger.names)
+	}
+	for i := 0; i < 3; i++ {
+		ctx.GetTreatment(fmt.Sprintf("exp%d", i))
+		ctx.Track(fmt.Sprintf("goal%d", i), nil)
+		if err := ctx.Publish(); err == nil || ctx.GetPendingCount() != 2 {
+			t.Fatalf("publish: %v, pending %d", err, ctx.GetPendingCount())
+		}
+	}
+	transport.respond = nil
+	if err := ctx.Publish(); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(logger.names, []string{"ok1", "ok2", "exp0", "goal0", "exp1", "goal1", "exp2", "goal2", "bad1", "bad2"}) {
+		t.Fatal(logger.names)
+	}
+}
+
+func TestPublishBatchesRecoveryBudget(t *testing.T) {
+	ctx, transport := batchContext()
+	var delivered []string
+	var names []string
+	for i := 0; i < 1000; i++ {
+		name := fmt.Sprint(i)
+		names = append(names, name)
+		ctx.Track(name, nil)
+	}
+	transport.respond = func(batch []string) int {
+		for _, name := range batch {
+			if name[len(name)-1]%2 == 0 {
+				return 413
+			}
+		}
+		delivered = append(delivered, batch...)
+		return 200
+	}
+	if err := ctx.Publish(); err == nil || len(transport.requests) > 33 || len(delivered) == 0 || int(ctx.GetPendingCount()) != 1000-len(delivered) {
+		t.Fatalf("publish: %v, requests %d, accepted %d, pending %d", err, len(transport.requests), len(delivered), ctx.GetPendingCount())
+	}
+	transport.respond = func(batch []string) int { delivered = append(delivered, batch...); return 200 }
+	if err := ctx.Publish(); err != nil {
+		t.Fatal(err)
+	}
+	sort.Strings(delivered)
+	sort.Strings(names)
+	if !reflect.DeepEqual(delivered, names) {
+		t.Fatal("delivery did not cover the queue exactly once")
+	}
+}
+
+func TestPublishBatchesGrowAfterLargePair(t *testing.T) {
+	ctx, transport := batchContext()
+	ctx.Track("big1", nil)
+	ctx.Track("big2", nil)
+	for i := 0; i < 2500; i++ {
+		ctx.Track(fmt.Sprint(i), nil)
+	}
+	transport.respond = func(batch []string) int {
+		if len(batch) > 1 && batch[0] == "big1" {
+			return 413
+		}
+		return 200
+	}
+	if err := ctx.Publish(); err != nil || len(transport.requests) > 33 || ctx.GetPendingCount() != 0 {
+		t.Fatalf("publish: %v, requests %d, pending %d", err, len(transport.requests), ctx.GetPendingCount())
+	}
+}
+
+func TestPublishBatchesAdjacentRejections(t *testing.T) {
+	for _, exposures := range []bool{false, true} {
+		ctx, transport := batchContext()
+		var delivered []string
+		transport.respond = func(names []string) int {
+			for _, name := range names {
+				if strings.HasPrefix(name, "bad") {
+					return 413
+				}
+			}
+			delivered = append(delivered, names...)
+			return 200
+		}
+		for _, name := range []string{"bad1", "bad2", "tail"} {
+			if exposures {
+				ctx.GetTreatment(name)
+			} else {
+				ctx.Track(name, nil)
+			}
+		}
+		for i := 0; i < 3; i++ {
+			ctx.Track(fmt.Sprintf("fresh%d", i), nil)
+			if err := ctx.Publish(); err == nil {
+				t.Fatal("expected rejection")
+			}
+		}
+		if ctx.GetPendingCount() != 2 || !reflect.DeepEqual(delivered, []string{"tail", "fresh0", "fresh1", "fresh2"}) {
+			t.Fatalf("exposures %v: pending %d, delivered %v", exposures, ctx.GetPendingCount(), delivered)
+		}
+	}
+}
+
+func TestPublishBatchesNoBudgetBeforeRejection(t *testing.T) {
+	ctx, transport := batchContext()
+	for i := 0; i < 300; i++ {
+		ctx.Units_[fmt.Sprint(i)] = "unit"
+	}
+	for i := 0; i < 1000; i++ {
+		ctx.Track(fmt.Sprint(i), nil)
+	}
+	if err := ctx.Publish(); err != nil || len(transport.requests) <= 33 || ctx.GetPendingCount() != 0 {
+		t.Fatalf("publish: %v, requests %d, pending %d", err, len(transport.requests), ctx.GetPendingCount())
+	}
+}
+
+func TestPublishBatchesInterruptedDeferredRetry(t *testing.T) {
+	ctx, transport := batchContext()
+	logger := &batchLog{}
+	ctx.EventLogger_ = logger
+	transport.respond = func(names []string) int {
+		for _, name := range names {
+			if strings.HasPrefix(name, "bad") {
+				return 413
+			}
+		}
+		return 200
+	}
+	for i := 0; i < 4; i++ {
+		ctx.Track(fmt.Sprintf("bad%d", i), nil)
+		ctx.Track(fmt.Sprintf("ok%d", i), nil)
+	}
+	for i := 0; i < 3; i++ {
+		if i == 2 {
+			ctx.Track("fresh", nil)
+		}
+		if err := ctx.Publish(); err == nil || ctx.GetPendingCount() != 4 {
+			t.Fatalf("flush %d: error %v, pending %d, accepted %v", i, err, ctx.GetPendingCount(), logger.names)
+		}
+	}
+	transport.respond = nil
+	if err := ctx.Publish(); err != nil || ctx.GetPendingCount() != 0 {
+		t.Fatalf("error %v, pending %d", err, ctx.GetPendingCount())
+	}
+	if !reflect.DeepEqual(logger.names, []string{"ok0", "ok1", "ok2", "ok3", "fresh", "bad0", "bad1", "bad2", "bad3"}) {
+		t.Fatal(logger.names)
 	}
 }

@@ -79,6 +79,7 @@ type contextState struct {
 	// transport/sealing, allowing loggers to re-enter Close safely.
 	finalizedFuture_ *future.Future
 	publishLogs_     []*future.Future
+	deferred_        deferredEvents
 	// publishOps_ are the gate operations of the publishes whose loggers have
 	// not returned, so a blocking Close or Finalize can lend them the custom
 	// audience gate. Guarded by stateLock_.
@@ -4659,6 +4660,8 @@ func (c *Context) flush(onRequeue func(error)) (*future.Future, *gateOperation, 
 			st.closeFailure_ = onRequeue
 		}
 		eventCount = c.PendingCount_.Load().(int32)
+		progress := publishProgress{deferred: st.deferred_}
+		st.deferred_ = deferredEvents{}
 		var exposures = make([]jsonmodels.Exposure, len(c.Exposures_))
 		var achievements = make([]jsonmodels.GoalAchievement, len(c.Achievements_))
 		// Close waits on transport settlement independently of logger delivery.
@@ -4723,8 +4726,7 @@ func (c *Context) flush(onRequeue func(error)) (*future.Future, *gateOperation, 
 			event.Goals = achievements
 			event.Exposures = exposures
 
-			var accepted publishProgress
-			c.callPublisher(event, &accepted).Listen(
+			c.callPublisher(event, &progress).Listen(
 				func(value future.Value, err error) {
 					// The publisher may return a future that is already complete,
 					// which runs this callback on the caller's stack, for example
@@ -4732,16 +4734,16 @@ func (c *Context) flush(onRequeue func(error)) (*future.Future, *gateOperation, 
 					// future on their own goroutine, so a logger that calls Close
 					// cannot block the call that started the publish.
 					if err != nil {
-						remainingExposures, remainingGoals := accepted.pending(event)
-						c.requeueEvents(st, remainingExposures, remainingGoals, err)
+						remainingExposures, remainingGoals := progress.pending(event)
+						c.requeueEvents(st, remainingExposures, remainingGoals, progress.deferred, err)
 					}
 					runLogger(st, op, done, err, func() {
-						for _, span := range accepted {
+						for _, span := range progress.accepted {
 							c.logEvent(Publish, span.batch(event))
 						}
 						if err != nil {
 							c.logEvent(Error, err)
-						} else if len(accepted) == 0 {
+						} else if len(progress.accepted) == 0 {
 							c.logEvent(Publish, event)
 						}
 					})
@@ -4756,6 +4758,7 @@ func (c *Context) flush(onRequeue func(error)) (*future.Future, *gateOperation, 
 		if onRequeue != nil {
 			st.closeFailure_ = onRequeue
 		}
+		st.deferred_ = deferredEvents{}
 		c.Exposures_ = nil
 		c.Achievements_ = nil
 		c.PendingCount_.Store(int32(0))
@@ -4930,7 +4933,7 @@ func (c *Context) callDataProvider() (loaded *future.Future) {
 // it calls the publisher, so events recorded while the publish was in flight
 // are already queued. The failed batch goes in front of them to keep the
 // queue in the order the events happened.
-func (c *Context) requeueEvents(st *contextState, exposures []jsonmodels.Exposure, achievements []jsonmodels.GoalAchievement, cause error) {
+func (c *Context) requeueEvents(st *contextState, exposures []jsonmodels.Exposure, achievements []jsonmodels.GoalAchievement, deferred deferredEvents, cause error) {
 	c.EventLock_.Lock()
 	defer c.EventLock_.Unlock()
 	// st is the state flush resolved: resolving it here could take
@@ -4942,12 +4945,16 @@ func (c *Context) requeueEvents(st *contextState, exposures []jsonmodels.Exposur
 	// Build new slices. The publisher can still hold the event that references
 	// the failed batch, so the batch slices must not be changed.
 	var restoredExposures = make([]jsonmodels.Exposure, 0, len(exposures)+len(c.Exposures_))
+	restoredExposures = append(restoredExposures, c.Exposures_[:st.deferred_.exposures]...)
 	restoredExposures = append(restoredExposures, exposures...)
-	c.Exposures_ = append(restoredExposures, c.Exposures_...)
+	c.Exposures_ = append(restoredExposures, c.Exposures_[st.deferred_.exposures:]...)
+	st.deferred_.exposures += deferred.exposures
 
 	var restoredAchievements = make([]jsonmodels.GoalAchievement, 0, len(achievements)+len(c.Achievements_))
+	restoredAchievements = append(restoredAchievements, c.Achievements_[:st.deferred_.goals]...)
 	restoredAchievements = append(restoredAchievements, achievements...)
-	c.Achievements_ = append(restoredAchievements, c.Achievements_...)
+	c.Achievements_ = append(restoredAchievements, c.Achievements_[st.deferred_.goals:]...)
+	st.deferred_.goals += deferred.goals
 
 	c.PendingCount_.Store(c.PendingCount_.Load().(int32) + int32(len(exposures)+len(achievements)))
 }
