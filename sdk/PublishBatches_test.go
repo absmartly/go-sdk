@@ -387,6 +387,59 @@ func TestPublishBatchesRecoveryBudget(t *testing.T) {
 	}
 }
 
+func TestPublishBatchesSingletonOnlyRecovery(t *testing.T) {
+	ctx, transport := batchContext()
+	var delivered, want []string
+	transport.respond = func(batch []string) int {
+		if len(batch) > 1 {
+			return 413
+		}
+		delivered = append(delivered, batch...)
+		return 200
+	}
+	for round, first := range []string{"exp", "goal", "exp", "goal"} {
+		for i := 0; i < 63; i++ {
+			name := fmt.Sprintf("exp%d-%d", round, i)
+			ctx.GetTreatment(name)
+			want = append(want, name)
+		}
+		if round == 0 {
+			ctx.Track("goal", nil)
+			want = append(want, "goal")
+		}
+		if round >= 2 {
+			for i := 0; i < 63; i++ {
+				name := fmt.Sprintf("goal%d-%d", round, i)
+				ctx.Track(name, nil)
+				want = append(want, name)
+			}
+		}
+		before := len(transport.requests)
+		accepted := len(delivered)
+		if err := ctx.Publish(); err == nil || !strings.Contains(err.Error(), "413") {
+			t.Fatalf("round %d: expected 413, got %v", round, err)
+		}
+		if round == 0 && !reflect.DeepEqual(transport.requests[0], want) {
+			t.Fatalf("unexpected first request: %v", transport.requests[0])
+		}
+		if attempts := len(transport.requests) - before; attempts > 33 || int(ctx.GetPendingCount())+len(delivered) != len(want) {
+			t.Fatalf("round %d: requests %d, accepted %d, pending %d", round, attempts, len(delivered), ctx.GetPendingCount())
+		}
+		if accepted == len(delivered) || !strings.HasPrefix(delivered[accepted], first) {
+			t.Errorf("round %d: expected %s progress, delivered %v", round, first, delivered[accepted:])
+		}
+	}
+	transport.respond = func(batch []string) int { delivered = append(delivered, batch...); return 200 }
+	if err := ctx.Publish(); err != nil || ctx.GetPendingCount() != 0 {
+		t.Fatalf("drain: %v, pending %d", err, ctx.GetPendingCount())
+	}
+	sort.Strings(delivered)
+	sort.Strings(want)
+	if !reflect.DeepEqual(delivered, want) {
+		t.Fatal("delivery did not cover the queue exactly once")
+	}
+}
+
 func TestPublishBatchesGrowAfterLargePair(t *testing.T) {
 	ctx, transport := batchContext()
 	ctx.Track("big1", nil)

@@ -125,6 +125,9 @@ func (d *deferredEvents) ranges(split, total int) []publishWindow {
 	exposures, goals := len(d.exposures.waiting), len(d.goals.waiting)
 	count := exposures + goals
 	if count == 0 {
+		if d.goalsFirst && split > 0 && split < total {
+			return []publishWindow{{split, total, false}, {0, split, false}}
+		}
 		return []publishWindow{{0, total, false}}
 	}
 	previous := []publishWindow{{0, exposures, true}, {split, split + goals, true}}
@@ -228,7 +231,10 @@ func (c Client) publishBatches(event jsonmodels.PublishEvent, progress *publishP
 	attempts := publishRecoveryAttempts
 	batchLimit, rejected, successes := limit, 0, 0
 	split := len(event.Exposures)
-	for _, window := range progress.deferred.ranges(split, total) {
+	goalsFirst := progress.deferred.goalsFirst
+	windows := progress.deferred.ranges(split, total)
+	leadingGoals := !windows[0].deferred && windows[0].start > 0
+	for _, window := range windows {
 		for start := window.start; start < window.end; {
 			end := start + 1
 			if end < window.end && batchLimit > 1 {
@@ -253,6 +259,9 @@ func (c Client) publishBatches(event jsonmodels.PublishEvent, progress *publishP
 			} else {
 				if remoteFailure != nil {
 					if attempts == 0 {
+						if !window.deferred {
+							progress.deferred.goalsFirst = !goalsFirst
+						}
 						return remoteFailure
 					}
 					attempts--
@@ -282,6 +291,9 @@ func (c Client) publishBatches(event jsonmodels.PublishEvent, progress *publishP
 				}
 				if response.StatusCode() != http.StatusRequestEntityTooLarge {
 					return errors.New(response.Status())
+				}
+				if remoteFailure == nil && leadingGoals && len(progress.accepted) > 0 {
+					attempts--
 				}
 				remoteFailure = errors.New(response.Status())
 				successes = 0

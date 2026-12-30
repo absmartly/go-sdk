@@ -4964,6 +4964,8 @@ func (c *Context) requeueEvents(st *contextState, exposures []jsonmodels.Exposur
 	if deferred.exposures.count()+deferred.goals.count() > 0 {
 		st.deferred_.goalsFirst = deferred.goalsFirst
 		st.deferred_.retryGoalsFirst = deferred.retryGoalsFirst
+	} else if deferred.goalsFirst {
+		st.deferred_.goalsFirst = true
 	}
 
 	c.PendingCount_.Store(c.PendingCount_.Load().(int32) + int32(len(exposures)+len(achievements)))
