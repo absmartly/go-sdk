@@ -62,6 +62,33 @@ func batchContext() (*Context, *batchTransport) {
 	return sdk.CreateContextWith(config, jsonmodels.ContextData{Experiments: []jsonmodels.Experiment{}}), transport
 }
 
+type batchCurrency string
+
+type batchUUID [16]byte
+
+func (id batchUUID) MarshalText() ([]byte, error) {
+	return []byte(fmt.Sprintf("%x", id[:])), nil
+}
+
+func TestPublishBatchesTypedProperties(t *testing.T) {
+	sku := "item"
+	for _, value := range []interface{}{
+		batchCurrency("EUR"), []int{1, 2}, map[string]float64{"total": 9.5},
+		[]map[string]interface{}{{"sku": sku}}, struct{ SKU string }{sku}, &sku,
+		time.Unix(1, 0).UTC(), time.Second, batchUUID{1},
+	} {
+		t.Run(fmt.Sprintf("%T", value), func(t *testing.T) {
+			ctx, transport := batchContext()
+			for i := 0; i < 1000; i++ {
+				ctx.Track("purchase", map[string]interface{}{"order": value})
+			}
+			if err := ctx.CloseWithError(); err != nil || len(transport.requests) != 1 || len(transport.requests[0]) != 1000 || ctx.GetPendingCount() != 0 {
+				t.Fatalf("close: %v, requests %d, pending %d", err, len(transport.requests), ctx.GetPendingCount())
+			}
+		})
+	}
+}
+
 type readerProperty struct {
 	reader *strings.Reader
 	calls  int
@@ -109,6 +136,21 @@ func TestPublishBatchesFirstEncoding(t *testing.T) {
 				t.Fatalf("publish: %v, requests %v, detail calls %d, attribute calls %d", err, transport.requests, detail.calls, source.calls)
 			}
 		})
+	}
+}
+
+func TestPublishBatchesAddressableEncoder(t *testing.T) {
+	ctx, transport := batchContext()
+	details := []readerProperty{{reader: strings.NewReader("order-42")}}
+	ctx.Track("first", nil)
+	ctx.Track("second", map[string]interface{}{"order": struct{ Details []readerProperty }{details}})
+	transport.respond = func(names []string) int { return 401 }
+	if err := ctx.Publish(); err == nil || details[0].calls != 0 || !reflect.DeepEqual(transport.requests, [][]string{{"first"}}) {
+		t.Fatalf("first publish: %v, requests %v, calls %d", err, transport.requests, details[0].calls)
+	}
+	transport.respond = nil
+	if err := ctx.Publish(); err != nil || details[0].calls != 1 || ctx.GetPendingCount() != 0 {
+		t.Fatalf("retry: %v, calls %d, pending %d", err, details[0].calls, ctx.GetPendingCount())
 	}
 }
 

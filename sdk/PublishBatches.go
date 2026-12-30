@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"reflect"
 	"sort"
+	"time"
 
 	"github.com/absmartly/go-sdk/sdk/jsonmodels"
 )
@@ -178,29 +180,54 @@ func (progress publishProgress) pending(event jsonmodels.PublishEvent) ([]jsonmo
 	return append(exposures, tail.Exposures...), append(goals, tail.Goals...)
 }
 
-func canSizeAhead(value interface{}, depth int) bool {
+func canSizeAhead(value reflect.Value, depth int) bool {
+	if !value.IsValid() {
+		return true
+	}
 	if depth == 0 {
 		return false
 	}
-	switch v := value.(type) {
-	case nil, bool, string, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, uintptr, float32, float64, json.Number, json.RawMessage, []byte, []string, map[string]string:
-		return true
-	case []interface{}:
-		for _, x := range v {
-			if !canSizeAhead(x, depth-1) {
-				return false
-			}
-		}
-		return true
-	case map[string]interface{}:
-		for _, x := range v {
-			if !canSizeAhead(x, depth-1) {
-				return false
-			}
-		}
+	t := value.Type()
+	switch t {
+	case reflect.TypeOf(time.Time{}), reflect.TypeOf((*time.Time)(nil)), reflect.TypeOf(json.RawMessage{}), reflect.TypeOf((*json.RawMessage)(nil)), reflect.TypeOf([]byte{}):
 		return true
 	}
-	return false
+	if t.Implements(jsonMarshalerType) {
+		return false
+	}
+	if t.Implements(textMarshalerType) {
+		return t.Kind() == reflect.Array && t.Elem().Kind() == reflect.Uint8
+	}
+	if value.CanAddr() {
+		pointer := value.Addr().Type()
+		if pointer.Implements(jsonMarshalerType) || pointer.Implements(textMarshalerType) {
+			return false
+		}
+	}
+	switch value.Kind() {
+	case reflect.Ptr, reflect.Interface:
+		return canSizeAhead(value.Elem(), depth-1)
+	case reflect.Map:
+		for iter := value.MapRange(); iter.Next(); {
+			if !canSizeAhead(iter.Key(), depth-1) || !canSizeAhead(iter.Value(), depth-1) {
+				return false
+			}
+		}
+	case reflect.Slice, reflect.Array:
+		for i := 0; i < value.Len(); i++ {
+			if !canSizeAhead(value.Index(i), depth-1) {
+				return false
+			}
+		}
+	case reflect.Struct:
+		for i := 0; i < value.NumField(); i++ {
+			field := t.Field(i)
+			if (field.PkgPath == "" || field.Anonymous) && field.Tag.Get("json") != "-" && !canSizeAhead(value.Field(i), depth-1) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 type publishEncoder struct {
@@ -234,7 +261,7 @@ func (e *publishEncoder) batchEnd(start, stop, limit int) (int, error) {
 				item = e.event.Exposures[end]
 			} else {
 				goal := e.event.Goals[end-split]
-				if i > 0 && !canSizeAhead(goal.Properties, 32) {
+				if i > 0 && !canSizeAhead(reflect.ValueOf(goal.Properties), 64) {
 					break
 				}
 				item = goal
