@@ -480,3 +480,44 @@ func TestPublishBatchesInterruptedDeferredRetry(t *testing.T) {
 		t.Fatal(logger.names)
 	}
 }
+
+func TestPublishBatchesRecoveredDeferredGoal(t *testing.T) {
+	for _, exposures := range []bool{false, true} {
+		ctx, transport := batchContext()
+		logger := &batchLog{}
+		ctx.EventLogger_ = logger
+		transport.respond = func(names []string) int { return 413 }
+		if exposures {
+			ctx.Track("recover", nil)
+		} else {
+			ctx.Track("bad1", nil)
+			ctx.Track("bad2", nil)
+		}
+		if err := ctx.Publish(); err == nil {
+			t.Fatal("expected rejection")
+		}
+		if exposures {
+			ctx.GetTreatment("bad1")
+			ctx.GetTreatment("bad2")
+		} else {
+			ctx.Track("recover", nil)
+		}
+		if err := ctx.Publish(); err == nil || ctx.GetPendingCount() != 3 {
+			t.Fatalf("error %v, pending %d", err, ctx.GetPendingCount())
+		}
+		transport.respond = func(names []string) int {
+			if len(names) == 1 && names[0] == "recover" {
+				return 200
+			}
+			return 413
+		}
+		for i := 0; i < 3; i++ {
+			if err := ctx.Publish(); err == nil {
+				t.Fatal("expected rejection")
+			}
+		}
+		if ctx.GetPendingCount() != 2 || !reflect.DeepEqual(logger.names, []string{"recover"}) {
+			t.Errorf("exposures %v: pending %d, accepted %v", exposures, ctx.GetPendingCount(), logger.names)
+		}
+	}
+}

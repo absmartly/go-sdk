@@ -4955,6 +4955,9 @@ func (c *Context) requeueEvents(st *contextState, exposures []jsonmodels.Exposur
 	restoredAchievements = append(restoredAchievements, achievements...)
 	c.Achievements_ = append(restoredAchievements, c.Achievements_[st.deferred_.goals:]...)
 	st.deferred_.goals += deferred.goals
+	if size := st.deferred_.exposures + st.deferred_.goals; size > 0 {
+		st.deferred_.cursor = (st.deferred_.cursor + deferred.cursor) % size
+	}
 
 	c.PendingCount_.Store(c.PendingCount_.Load().(int32) + int32(len(exposures)+len(achievements)))
 }

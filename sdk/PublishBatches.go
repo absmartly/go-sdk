@@ -63,7 +63,7 @@ func (s publishSpan) batch(event jsonmodels.PublishEvent) jsonmodels.PublishEven
 }
 
 type deferredEvents struct {
-	exposures, goals int
+	exposures, goals, cursor int
 }
 
 func (d deferredEvents) ranges(split, total int) (fresh, previous []publishSpan) {
@@ -72,10 +72,15 @@ func (d deferredEvents) ranges(split, total int) (fresh, previous []publishSpan)
 	} else {
 		fresh = []publishSpan{{d.exposures, split}, {split + d.goals, total}}
 	}
-	if d.exposures == split {
-		previous = []publishSpan{{0, split + d.goals}}
+	if d.exposures+d.goals == 0 {
+		return fresh, nil
+	}
+	offset := d.cursor % (d.exposures + d.goals)
+	if offset < d.exposures {
+		previous = []publishSpan{{offset, d.exposures}, {split, split + d.goals}, {0, offset}}
 	} else {
-		previous = []publishSpan{{0, d.exposures}, {split, split + d.goals}}
+		pivot := split + offset - d.exposures
+		previous = []publishSpan{{pivot, split + d.goals}, {0, d.exposures}, {split, pivot}}
 	}
 	return fresh, previous
 }
@@ -223,12 +228,12 @@ func (c Client) publishBatches(event jsonmodels.PublishEvent, progress *publishP
 				failure = remoteFailure
 				rejected++
 			}
-			if !isDeferred {
-				if start < split {
-					progress.deferred.exposures++
-				} else {
-					progress.deferred.goals++
-				}
+			if isDeferred {
+				progress.deferred.cursor++
+			} else if start < split {
+				progress.deferred.exposures++
+			} else {
+				progress.deferred.goals++
 			}
 			if rejected >= publishMaxRejections {
 				return failure
